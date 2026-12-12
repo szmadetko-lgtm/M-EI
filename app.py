@@ -3,12 +3,19 @@
 # Uruchom lokalnie: python app.py
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, urlencode
-from urllib.request import urlopen
+from urllib.parse import urlparse, urlencode, parse_qs
+from urllib.request import urlopen, Request
 from urllib.error import URLError, HTTPError
 import json
 import os
 import time
+import sqlite3
+import hashlib
+import secrets
+import hmac
+import re
+from http.cookies import SimpleCookie
+from concurrent.futures import ThreadPoolExecutor
 
 COUNTRY_NAMES_PL = {
     "PL": "Polska", "US": "Stany Zjednoczone", "GB": "Wielka Brytania",
@@ -25,16 +32,57 @@ COUNTRY_NAMES_PL = {
 }
 
 INDICATORS = {
+    # Dane ogólne i obronne — tylko zagregowane wskaźniki publiczne.
     "population": "SP.POP.TOTL",
     "gdp": "NY.GDP.MKTP.CD",
     "defense_share": "MS.MIL.XPND.GD.ZS",
     "military_expenditure": "MS.MIL.XPND.CD",
     "personnel": "MS.MIL.TOTL.P1",
     "land_area": "AG.LND.TOTL.K2",
+    # Gospodarka — World Development Indicators.
+    "gdp_growth": "NY.GDP.MKTP.KD.ZG",
+    "gdp_per_capita": "NY.GDP.PCAP.CD",
+    "inflation": "FP.CPI.TOTL.ZG",
+    "unemployment": "SL.UEM.TOTL.ZS",
+    "exports": "NE.EXP.GNFS.CD",
+    "imports": "NE.IMP.GNFS.CD",
+    "exports_pct": "NE.EXP.GNFS.ZS",
+    "imports_pct": "NE.IMP.GNFS.ZS",
+    "fdi": "BX.KLT.DINV.CD.WD",
+    "government_debt": "GC.DOD.TOTL.GD.ZS",
+    "agriculture": "NV.AGR.TOTL.ZS",
+    "industry": "NV.IND.TOTL.ZS",
+    "services": "NV.SRV.TOTL.ZS",
+    "exchange_rate": "PA.NUS.FCRF",
+    "reserves": "FI.RES.TOTL.CD",
+    "population_growth": "SP.POP.GROW",
+    "urban_population": "SP.URB.TOTL.IN.ZS",
 }
+
+ECONOMY_LABELS = {
+    "gdp_growth": ("Wzrost PKB", "% rocznie", "percent"),
+    "gdp_per_capita": ("PKB na mieszkańca", "USD na osobę", "money"),
+    "inflation": ("Inflacja CPI", "% rocznie", "percent"),
+    "unemployment": ("Bezrobocie", "% siły roboczej", "percent"),
+    "exports": ("Eksport towarów i usług", "USD", "money"),
+    "imports": ("Import towarów i usług", "USD", "money"),
+    "exports_pct": ("Eksport względem PKB", "% PKB", "percent"),
+    "imports_pct": ("Import względem PKB", "% PKB", "percent"),
+    "fdi": ("Bezpośrednie inwestycje zagraniczne", "USD", "money"),
+    "government_debt": ("Dług publiczny", "% PKB", "percent"),
+    "agriculture": ("Rolnictwo — udział w PKB", "% PKB", "percent"),
+    "industry": ("Przemysł — udział w PKB", "% PKB", "percent"),
+    "services": ("Usługi — udział w PKB", "% PKB", "percent"),
+    "exchange_rate": ("Kurs walutowy", "jednostek waluty za 1 USD", "number"),
+    "reserves": ("Rezerwy międzynarodowe", "USD", "money"),
+    "population_growth": ("Przyrost ludności", "% rocznie", "percent"),
+    "urban_population": ("Ludność miejska", "% ludności", "percent"),
+}
+
 
 COUNTRY_LIST_CACHE = None
 COUNTRY_LIST_CACHE_AT = 0
+COUNTRY_DATA_CACHE = {}
 
 
 def fetch_json(url, timeout=12):
@@ -49,7 +97,7 @@ def get_countries():
     if COUNTRY_LIST_CACHE is not None and time.time() - COUNTRY_LIST_CACHE_AT < 3600:
         return COUNTRY_LIST_CACHE
 
-    url = "https://api.worldbank.org/v2/country?" + urlencode({"format": "json", "per_page": 400})
+    url = "https://api.worldbank.org/v2/pl/country?" + urlencode({"format": "json", "per_page": 400})
     try:
         payload = fetch_json(url)
         rows = payload[1] if isinstance(payload, list) and len(payload) > 1 and payload[1] else []
@@ -60,6 +108,7 @@ def get_countries():
             if len(code) == 2 and region != "Aggregates":
                 countries.append({
                     "code": code,
+                    "iso3": item.get("id", ""),
                     "name": COUNTRY_NAMES_PL.get(code, item.get("name", code)),
                     "capital": item.get("capitalCity") or "Brak danych",
                     "region": region or "Brak danych",
@@ -72,11 +121,8 @@ def get_countries():
     except (URLError, HTTPError, TimeoutError, ValueError, TypeError, OSError):
         pass
 
-    # Lista awaryjna, gdy zewnętrzne API jest chwilowo niedostępne.
-    return [
-        {"code": code, "name": name, "capital": "Brak danych", "region": "Brak danych", "income_level": "Brak danych"}
-        for code, name in sorted(COUNTRY_NAMES_PL.items(), key=lambda pair: pair[1].casefold())
-    ]
+    # Nie pokazujemy krótkiej, niepełnej listy jako „wszystkich państw”.
+    return []
 
 
 def latest_value(country_code, indicator):
@@ -96,35 +142,266 @@ def latest_value(country_code, indicator):
 
 
 def country_data(code):
+    code = code.upper()
+    cached = COUNTRY_DATA_CACHE.get(code)
+    if cached and time.time() - cached[0] < 900:
+        return cached[1]
+
     country = next((item for item in get_countries() if item["code"] == code), None)
     if country is None:
         return None
 
-    raw = {key: latest_value(code, indicator) for key, indicator in INDICATORS.items()}
-    gdp = raw["gdp"]["value"] if raw["gdp"] else None
-    defense_share = raw["defense_share"]["value"] if raw["defense_share"] else None
-    estimated_spending = gdp * defense_share / 100 if gdp is not None and defense_share is not None else None
-    reported_spending = raw["military_expenditure"]["value"] if raw["military_expenditure"] else estimated_spending
-    population = raw["population"]["value"] if raw["population"] else None
-    personnel = raw["personnel"]["value"] if raw["personnel"] else None
-    personnel_per_1000 = personnel / population * 1000 if personnel is not None and population else None
+    # Wskaźniki pobieramy równolegle. Poprzednia wersja odpytując API
+    # sekwencyjnie potrafiła długo czekać i kończyć się pustym ekranem.
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        pairs = list(pool.map(lambda pair: (pair[0], latest_value(code, pair[1])), INDICATORS.items()))
+    raw = dict(pairs)
 
-    return {
+    population = raw["population"]["value"] if raw.get("population") else None
+    personnel = raw["personnel"]["value"] if raw.get("personnel") else None
+    personnel_per_1000 = personnel / population * 1000 if personnel is not None and population else None
+    exports = raw["exports"]["value"] if raw.get("exports") else None
+    imports = raw["imports"]["value"] if raw.get("imports") else None
+    trade_balance = exports - imports if exports is not None and imports is not None else None
+
+    result = {
         "code": code,
+        "iso3": country.get("iso3", ""),
         "name": country["name"],
         "capital": country["capital"],
         "region": country["region"],
         "income_level": country["income_level"],
-        "population": raw["population"],
-        "gdp": raw["gdp"],
-        "defense_share": raw["defense_share"],
-        "military_expenditure": raw["military_expenditure"],
-        "personnel": raw["personnel"],
-        "land_area": raw["land_area"],
+        "indicators": raw,
+        "indicator_codes": INDICATORS,
+        "population": raw.get("population"),
+        "gdp": raw.get("gdp"),
+        "defense_share": raw.get("defense_share"),
+        "military_expenditure": raw.get("military_expenditure"),
+        "personnel": raw.get("personnel"),
+        "land_area": raw.get("land_area"),
         "personnel_per_1000": personnel_per_1000,
-        "estimated_spending": estimated_spending,
-        "reported_spending": reported_spending,
+        "reported_spending": raw.get("military_expenditure")["value"] if raw.get("military_expenditure") else None,
+        "trade_balance": trade_balance,
+        "source": "World Bank — World Development Indicators",
+        "source_url": "https://data.worldbank.org/",
     }
+    COUNTRY_DATA_CACHE[code] = (time.time(), result)
+    return result
+
+
+# --- Konta, sesje i historia (SQLite) ---
+DB_PATH = os.environ.get("MAI_DB_PATH", "mai.sqlite3")
+SESSION_DAYS = 30
+MARKETSTACK_API_KEY = os.environ.get("MARKETSTACK_API_KEY", "").strip()
+BRAVE_API_KEY = os.environ.get("BRAVE_API_KEY", "").strip()
+STOCK_SEARCH_CACHE = {}
+STOCK_CHART_CACHE = {}
+WEB_SEARCH_CACHE = {}
+
+
+def db_connect():
+    folder = os.path.dirname(os.path.abspath(DB_PATH))
+    os.makedirs(folder, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with db_connect() as conn:
+        conn.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            username TEXT PRIMARY KEY COLLATE NOCASE,
+            salt TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+            token_hash TEXT PRIMARY KEY,
+            username TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS search_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL,
+            category TEXT NOT NULL,
+            query TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_history_user ON search_history(username, id DESC);
+        """)
+
+
+def password_digest(password, salt_hex):
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), 310000).hex()
+
+
+def create_session(handler, username):
+    token = secrets.token_urlsafe(36)
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    expires = int(time.time()) + SESSION_DAYS * 86400
+    with db_connect() as conn:
+        conn.execute("INSERT INTO sessions(token_hash, username, expires_at) VALUES(?,?,?)", (token_hash, username, expires))
+    secure = "; Secure" if handler.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
+    handler.response_cookie = f"mai_session={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_DAYS*86400}{secure}"
+
+
+def current_user(handler):
+    cookie = SimpleCookie()
+    try:
+        cookie.load(handler.headers.get("Cookie", ""))
+        morsel = cookie.get("mai_session")
+        if not morsel:
+            return None
+        token_hash = hashlib.sha256(morsel.value.encode("utf-8")).hexdigest()
+        with db_connect() as conn:
+            row = conn.execute("SELECT username FROM sessions WHERE token_hash=? AND expires_at>?", (token_hash, int(time.time()))).fetchone()
+            return row["username"] if row else None
+    except (sqlite3.Error, ValueError):
+        return None
+
+
+def require_user(handler):
+    user = current_user(handler)
+    if not user:
+        json_response(handler, {"error": "Zaloguj się, aby korzystać z tej funkcji."}, 401)
+        return None
+    return user
+
+
+def save_history(username, category, query):
+    query = str(query).strip()[:300]
+    if not query:
+        return
+    with db_connect() as conn:
+        conn.execute("INSERT INTO search_history(username, category, query, created_at) VALUES(?,?,?,?)",
+                     (username, category[:30], query, int(time.time())))
+        conn.execute("DELETE FROM search_history WHERE username=? AND id NOT IN (SELECT id FROM search_history WHERE username=? ORDER BY id DESC LIMIT 100)", (username, username))
+
+
+def marketstack_request(endpoint, params=None):
+    if not MARKETSTACK_API_KEY:
+        raise RuntimeError("Brak klucza MARKETSTACK_API_KEY w ustawieniach Render.")
+    query = dict(params or {})
+    query["access_key"] = MARKETSTACK_API_KEY
+    url = "https://api.apilayer.net/marketstack/v2/" + endpoint.lstrip("/") + "?" + urlencode(query)
+    return fetch_json(url, timeout=18)
+
+
+def stock_search(query):
+    query = query.strip()[:80]
+    if len(query) < 2:
+        return []
+    key = query.casefold()
+    cached = STOCK_SEARCH_CACHE.get(key)
+    if cached and time.time() - cached[0] < 900:
+        return cached[1]
+    payload = marketstack_request("tickerslist", {"search": query, "limit": 12, "offset": 0})
+    rows = payload.get("data", []) if isinstance(payload, dict) else []
+    results = []
+    for row in rows:
+        exchange = row.get("stock_exchange") or {}
+        symbol = row.get("symbol") or row.get("ticker")
+        name = row.get("name") or row.get("company_name") or symbol
+        if symbol:
+            results.append({"symbol": symbol, "name": name, "exchange": exchange.get("acronym") or exchange.get("name") or row.get("exchange_code") or row.get("exchange"), "country": exchange.get("country") or row.get("country")})
+    STOCK_SEARCH_CACHE[key] = (time.time(), results)
+    return results
+
+
+def stock_history(symbol):
+    symbol = symbol.strip().upper()[:30]
+    cached = STOCK_CHART_CACHE.get(symbol)
+    if cached and time.time() - cached[0] < 1800:
+        return cached[1]
+    # Free plan generally supplies end-of-day data; do not imply live quotes.
+    payload = marketstack_request("eod", {"symbols": symbol, "sort": "ASC", "limit": 100})
+    rows = payload.get("data", []) if isinstance(payload, dict) else []
+    history = []
+    for row in rows:
+        close = row.get("adj_close") if row.get("adj_close") is not None else row.get("close")
+        if close is not None:
+            history.append({"date": (row.get("date") or "")[:10], "close": close, "volume": row.get("volume"), "currency": row.get("price_currency") or ""})
+    result = {"symbol": symbol, "history": history, "source": "Marketstack", "last_updated": rows[-1].get("date") if rows else None, "note": "Dane dzienne (EOD); aktualność zależy od planu i godzin publikacji giełdy."}
+    STOCK_CHART_CACHE[symbol] = (time.time(), result)
+    return result
+
+
+
+def is_restricted_search(query):
+    """Block searches that seek weapon access/use or practical violent instructions."""
+    q = query.casefold()
+    blocked_groups = [
+        ("weapon", "firearm", "gun", "rifle", "pistol", "ammunition", "ammo", "buy a gun", "how to use a gun"),
+        ("broń", "pistolet", "karabin", "amunicja", "nabój", "kupno broni", "jak używać broni", "jak zrobić broń"),
+        ("build a weapon", "make a bomb", "explosive", "attack plan", "attack tactics", "how to attack", "weapon instructions"),
+        ("ładunek wybuchowy", "materiały wybuchowe", "plan ataku", "taktyka ataku", "instrukcja obsługi broni"),
+    ]
+    return any(term in q for group in blocked_groups for term in group)
+
+def brave_context(query):
+    query = query.strip()[:500]
+    if not BRAVE_API_KEY:
+        raise RuntimeError("Brak klucza BRAVE_API_KEY. Wyszukiwanie i odpowiedzi internetowe wymagają skonfigurowania Brave Search API.")
+    key = query.casefold()
+    cached = WEB_SEARCH_CACHE.get(key)
+    if cached and time.time() - cached[0] < 600:
+        return cached[1]
+
+    # Brave Answers tworzy odpowiedź AI na podstawie bieżącego wyszukiwania.
+    answer_url = "https://api.search.brave.com/res/v1/chat/completions"
+    answer_body = json.dumps({
+        "model": "brave",
+        "stream": False,
+        "country": "PL",
+        "language": "pl",
+        "safesearch": "strict",
+        "messages": [{"role": "user", "content": query}]
+    }).encode("utf-8")
+    answer_request = Request(answer_url, data=answer_body, headers={
+        "Accept": "application/json", "Content-Type": "application/json",
+        "X-Subscription-Token": BRAVE_API_KEY, "User-Agent": "M-AI-Educational/1.0"
+    }, method="POST")
+    answer_payload = fetch_json_request(answer_request, timeout=35)
+    choices = answer_payload.get("choices") or []
+    answer = ""
+    if choices:
+        message = choices[0].get("message") or choices[0].get("delta") or {}
+        answer = str(message.get("content") or "")
+
+    # Osobne wyniki wyszukiwania dostarczają klikalne źródła do weryfikacji odpowiedzi.
+    results = []
+    try:
+        search_url = "https://api.search.brave.com/res/v1/web/search?" + urlencode({
+            "q": query, "count": 5, "country": "PL", "search_lang": "pl", "safesearch": "strict"
+        })
+        search_request = Request(search_url, headers={
+            "Accept": "application/json", "X-Subscription-Token": BRAVE_API_KEY,
+            "User-Agent": "M-AI-Educational/1.0"
+        })
+        search_payload = fetch_json_request(search_request, timeout=20)
+        web = search_payload.get("web") or {}
+        for item in (web.get("results") or [])[:5]:
+            results.append({"title": item.get("title") or "Wynik wyszukiwania", "url": item.get("url") or "", "snippet": item.get("description") or ""})
+    except Exception:
+        # Nie blokuj samej odpowiedzi AI, jeżeli osobny endpoint wyników ma inny plan dostępu.
+        results = []
+    result = {
+        "query": query, "answer": answer, "results": results,
+        "source": "Brave Answers + Brave Web Search",
+        "note": "Odpowiedź wygenerowana przez Brave Answers na podstawie wyszukiwania internetowego. Poniżej podano osobne wyniki do weryfikacji. Sprawdzaj daty, autorów i wiarygodność źródeł."
+    }
+    WEB_SEARCH_CACHE[key] = (time.time(), result)
+    return result
+
+
+def fetch_json_request(request, timeout=12):
+    with urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+init_db()
 
 
 PAGE = r'''<!DOCTYPE html>
@@ -148,21 +425,26 @@ h1{font-size:22px;margin:7px 0}.status,.live{font:9px 'DM Mono';letter-spacing:1
 select,input{background:#0b141a;border:1px solid #35504f;color:var(--text);padding:11px 13px;border-radius:6px;font:11px Manrope}
 .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:14px}.stat{padding:18px;min-height:135px}.stat-icon{display:block;color:var(--mint);font-size:20px;margin-bottom:13px}.stat small,.details small{display:block;font:9px 'DM Mono';letter-spacing:1px;color:var(--muted)}.stat strong{display:block;font-size:20px;margin:9px 0 5px;overflow-wrap:anywhere}.muted{color:#71838e;font:10px 'DM Mono'}
 .details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px;padding:12px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}.details small{font-size:8px;margin-bottom:5px}.details b{font-size:10px;font-weight:600;color:#d4dfe4}.desc,.disclaimer{font-size:10px;line-height:1.7;color:#91a2ac}.disclaimer{margin-top:12px}
-.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.item{padding:18px}.item h4{font-size:16px;margin:3px 0 4px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.economy-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px;margin-top:16px}.economy-card{padding:15px;min-width:0}.economy-card small{display:block;color:var(--muted);font:9px 'DM Mono';line-height:1.5}.economy-card strong{display:block;font-size:17px;margin:8px 0;overflow-wrap:anywhere}.economy-card .muted{display:block;line-height:1.6}.source-line{font-size:10px;color:#8da0aa;line-height:1.7;margin-top:14px}.source-line a{color:var(--mint)}.item{padding:18px}.item h4{font-size:16px;margin:3px 0 4px}
 .lower{display:grid;grid-template-columns:.8fr 1.2fr;gap:13px;margin-top:25px}.spending,.assistant{padding:21px}.spending strong{display:block;color:var(--mint);font-size:25px;margin:20px 0 9px}.spending p{font-size:11px;color:#9aabb5;line-height:1.7}
 .chatlog{height:180px;overflow:auto;padding:14px 0;display:flex;flex-direction:column;gap:9px}.bubble{max-width:90%;padding:10px 12px;border-radius:8px;font-size:11px;line-height:1.6;white-space:pre-wrap}.bot{background:#19262e;color:#c5d2d9;align-self:flex-start}.user{background:#16463e;color:#e3fff6;align-self:flex-end}
 #chatform{display:flex;gap:8px}#question{flex:1;min-width:0}button{background:var(--mint);border:0;border-radius:6px;padding:11px 15px;font:10px 'DM Mono';font-weight:bold;color:#07130f;cursor:pointer}
 footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var(--muted);font:9px 'DM Mono'}footer span{margin-left:auto;margin-right:18px}footer a{color:var(--mint);text-decoration:none}
 #profile-panel{display:none;padding:14px;margin:12px 0;gap:8px;align-items:center}
-@media(max-width:900px){.shell{grid-template-columns:1fr}.sidebar{display:none}.stats{grid-template-columns:repeat(2,1fr)}.lower{grid-template-columns:1fr}}
-@media(max-width:600px){main{padding:20px 4%}.hero{padding:22px}.hero h2{font-size:27px}.hero-mark{font-size:28px}.selector{align-items:flex-start;flex-direction:column;gap:12px}.selector select{width:100%}.grid{grid-template-columns:1fr}footer{flex-wrap:wrap;gap:8px}footer span{margin:0}}
+
+.auth-cover{position:fixed;inset:0;z-index:1000;background:rgba(3,8,12,.96);display:flex;align-items:center;justify-content:center;padding:18px}
+.auth-card{width:min(440px,100%);background:#101922;border:1px solid #35504f;border-radius:14px;padding:26px;box-shadow:0 20px 70px #0009}
+.auth-card h2{margin:8px 0 6px}.auth-card p{color:#91a2ac;font-size:12px;line-height:1.6}.auth-card input{width:100%;margin:7px 0}.auth-actions{display:flex;gap:8px;margin:12px 0}.auth-actions button{flex:1}.auth-error{color:#ff9b9b;font-size:11px;min-height:18px}.auth-hidden{display:none!important}
+.market-layout{display:grid;grid-template-columns:1fr;gap:14px}.market-search{display:flex;gap:8px;margin:16px 0;position:relative}.market-search input{flex:1;min-width:0}.suggestions{position:absolute;top:44px;left:0;right:0;background:#0b141a;border:1px solid #35504f;border-radius:8px;z-index:10;max-height:250px;overflow:auto}.suggestion{padding:10px 12px;border-bottom:1px solid #22313c;cursor:pointer;font-size:12px}.suggestion:hover{background:#19302e}.suggestion small{display:block;color:#81919c;margin-top:3px}.stock-detail{display:none;padding:18px;margin-top:14px}.stock-meta{display:flex;gap:16px;flex-wrap:wrap;color:#91a2ac;font-size:11px;margin:10px 0}.chart-wrap{height:300px;position:relative;margin-top:16px}.chart-wrap canvas{width:100%;height:100%}.search-results{display:grid;gap:10px;margin-top:15px}.web-result{padding:13px;border:1px solid var(--line);border-radius:8px;background:#0c151c}.web-result a{color:var(--mint);font-size:13px;font-weight:700}.web-result p{font-size:11px;line-height:1.6;color:#9aabb5;margin:7px 0}.history-list{display:grid;gap:8px;margin-top:12px}.history-row{display:flex;justify-content:space-between;gap:12px;padding:10px;border-bottom:1px solid var(--line);font-size:11px}.history-row small{color:#81919c}.market-disclaimer{font-size:10px;color:#91a2ac;line-height:1.6;margin-top:12px}
+
+@media(max-width:900px){.shell{grid-template-columns:1fr}.sidebar{display:none}.stats{grid-template-columns:repeat(2,1fr)}.economy-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.lower{grid-template-columns:1fr}}
+@media(max-width:600px){main{padding:20px 4%}.hero{padding:22px}.hero h2{font-size:27px}.hero-mark{font-size:28px}.selector{align-items:flex-start;flex-direction:column;gap:12px}.selector select{width:100%}.grid,.economy-grid{grid-template-columns:1fr}footer{flex-wrap:wrap;gap:8px}footer span{margin:0}}
 </style></head><body>
 <div class="shell">
 <aside class="sidebar"><div class="brand">◈ <b>M-AI</b><small>MILITARY-AI / COUNTRY INTELLIGENCE</small></div>
-<div class="side-label">NAWIGACJA</div><a class="nav active" href="#top">▦ &nbsp; Panel główny</a><a class="nav" href="#overview">◎ &nbsp; Profil państwa</a><a class="nav" href="#assistant">✳ &nbsp; Asystent M-AI</a>
+<div class="side-label">NAWIGACJA</div><a class="nav active" href="#top">▦ &nbsp; Panel główny</a><a class="nav" href="#overview">◎ &nbsp; Profil państwa</a><a class="nav" href="#economy">$ &nbsp; Gospodarka</a><a class="nav" href="#markets">▥ &nbsp; Giełdy</a><a class="nav" href="#websearch">⌕ &nbsp; Internet</a><a class="nav" href="#history">◷ &nbsp; Historia</a><a class="nav" href="#assistant">✳ &nbsp; Asystent M-AI</a>
 <div class="note">● SYSTEM ONLINE<small>Dane publiczne • projekt edukacyjny</small></div></aside>
-<main id="top"><header class="topbar"><div><div class="eyebrow">M-AI / MILITARY-AI</div><h1>Country Intelligence</h1><div id="profile-label" class="muted">Profil: gość</div></div><div style="display:flex;align-items:center;gap:10px"><button type="button" id="profile-toggle">USTAW NAZWĘ</button><div class="status">● INTERFEJS GOTOWY</div></div></header>
-<div id="profile-panel" class="panel"><label for="profile-input" class="muted">Twoja nazwa:</label><input id="profile-input" maxlength="32" placeholder="Wpisz nazwę..."/><button type="button" id="profile-save">ZAPISZ</button><button type="button" id="profile-cancel" style="background:#263640;color:#eaf1f5">ZAMKNIJ</button></div>
+<main id="top"><header class="topbar"><div><div class="eyebrow">M-AI / MILITARY-AI</div><h1>Country Intelligence</h1><div id="profile-label" class="muted">Nie zalogowano</div></div><div style="display:flex;align-items:center;gap:10px"><button type="button" id="logout-button">WYLOGUJ</button><div class="status">● INTERFEJS GOTOWY</div></div></header>
 <section class="hero"><div><div class="eyebrow">GLOBAL COUNTRY EXPLORER</div><h2>Analizuj państwa.<br><em>Odkrywaj dane.</em></h2><p>Publiczne dane o ludności, gospodarce, wydatkach wojskowych, personelu i ogólnych instytucjach obronnych.</p></div><div class="hero-mark">M-<span>◈</span>AI</div></section>
 <section class="selector panel"><div><div class="eyebrow">OBSZAR ANALIZY</div><h3>Wybierz państwo</h3><span class="muted" id="country-count">Wczytywanie listy państw...</span></div><select id="country"><option value="PL">Polska</option></select></section>
 <section id="overview"><div class="section-head"><div><div class="eyebrow">PUBLIC DATA OVERVIEW</div><h3 id="country-title">Polska</h3></div><span class="live">● WORLD BANK</span></div>
@@ -176,31 +458,49 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 <article class="stat panel"><span class="stat-icon">♙</span><small>PERSONEL / 1000 MIESZKAŃCÓW</small><strong id="personnel-ratio">—</strong><span class="muted">Wskaźnik orientacyjny</span></article>
 <article class="stat panel"><span class="stat-icon">⌖</span><small>STOLICA</small><strong id="capital">—</strong><span class="muted">Dane World Bank</span></article>
 <article class="stat panel"><span class="stat-icon">▦</span><small>POWIERZCHNIA (KM²)</small><strong id="land-area">—</strong><span class="muted" id="land-area-year">Ładowanie</span></article></div></section>
-<section class="panel" style="padding:20px;margin-top:24px"><div class="eyebrow">PROFIL PAŃSTWA</div><h3>Informacje ogólne</h3><div class="details" style="margin-top:14px"><div><small>REGION</small><b id="region">—</b></div><div><small>GRUPA DOCHODOWA</small><b id="income-level">—</b></div></div><p class="desc">Raport obejmuje ludność, gospodarkę, wydatki wojskowe, personel wojskowy, powierzchnię i podstawowe informacje o państwie. Wartości pochodzą z publicznych baz danych, a przy każdej liczbie podawany jest rok.</p><p class="disclaimer">Dane mogą być niepełne lub opóźnione. Wydatki wojskowe i liczebność personelu są wskaźnikami ogólnymi, a nie opisem gotowości lub rozmieszczenia sił.</p></section>
+<section class="panel" style="padding:22px;margin-top:24px" id="economy"><div class="eyebrow">ECONOMIC INTELLIGENCE / WORLD BANK</div><h3>Rozbudowany profil gospodarki</h3><p class="desc">Poniższe wartości są pobierane z publicznych szeregów danych Banku Światowego. Każda liczba ma własny rok obserwacji. Różne wskaźniki mogą pochodzić z różnych lat — nie należy traktować ich jako jednego pomiaru w tym samym czasie.</p><div class="economy-grid" id="economy-grid"><div class="economy-card panel"><small>STATUS DANYCH</small><strong>Wczytywanie…</strong><span class="muted">Łączenie z World Bank API</span></div></div><div class="source-line">Źródło: <a href="https://data.worldbank.org/" target="_blank" rel="noopener">World Bank Open Data</a> · <a href="https://datahelpdesk.worldbank.org/knowledgebase/articles/889392" target="_blank" rel="noopener">dokumentacja API</a>. Brak wartości oznacza brak dostępnej obserwacji, a nie zero.</div></section>
+<section class="panel" style="padding:20px;margin-top:24px"><div class="eyebrow">PROFIL PAŃSTWA</div><h3>Informacje ogólne</h3><div class="details" style="margin-top:14px"><div><small>REGION</small><b id="region">—</b></div><div><small>GRUPA DOCHODOWA</small><b id="income-level">—</b></div></div><p class="desc">Raport obejmuje ludność, gospodarkę, wydatki wojskowe, personel wojskowy, powierzchnię i podstawowe informacje o państwie. Wartości pochodzą z publicznych baz danych; rok obserwacji jest wyświetlany przy każdym wskaźniku.</p><p class="disclaimer">Dane mogą być niepełne lub opóźnione. Wydatki wojskowe i liczebność personelu są wskaźnikami ogólnymi, a nie opisem gotowości lub rozmieszczenia sił.</p></section>
 <section class="panel" style="padding:20px;margin-top:24px"><div class="eyebrow">STRUKTURA OBRONNA — W UJĘCIU OGÓLNYM</div><h3>Główne obszary działalności</h3><div class="grid" style="margin-top:14px"><article class="item panel"><h4>Siły lądowe</h4><p class="desc">Odpowiadają ogólnie za zadania obronne na obszarze lądowym.</p></article><article class="item panel"><h4>Siły powietrzne</h4><p class="desc">Zajmują się ochroną przestrzeni powietrznej, transportem i wsparciem ratownictwa.</p></article><article class="item panel"><h4>Siły morskie</h4><p class="desc">W państwach nadmorskich wspierają bezpieczeństwo morskie i ochronę żeglugi.</p></article><article class="item panel"><h4>Wsparcie i logistyka</h4><p class="desc">Obejmują łączność, szkolenie, opiekę medyczną, transport i utrzymanie infrastruktury.</p></article></div></section>
-<section class="lower"><article class="panel spending"><div class="eyebrow">PUBLIC INDICATOR</div><h3>Wydatki wojskowe</h3><strong id="spending">—</strong><p>Wartość raportowana przez World Bank; jeśli jej brak, strona pokazuje szacunek obliczony z PKB i udziału wydatków wojskowych.</p></article>
+<section class="panel" id="markets" style="padding:22px;margin-top:24px">
+<div class="eyebrow">GLOBAL EQUITY MARKETS</div><h3>Giełdy i notowania spółek</h3>
+<p class="desc">Wyszukuj spółki według nazwy lub symbolu, otwieraj wykresy dziennych cen zamknięcia i sprawdzaj rynek notowania. Dane dostarcza Marketstack. Zakres zależy od dostępnych giełd i planu API.</p>
+<div class="market-search"><input id="stock-query" autocomplete="off" placeholder="Wpisz nazwę firmy lub ticker, np. Apple / AAPL"><button id="stock-search-button" type="button">SZUKAJ</button><div id="stock-suggestions" class="suggestions" hidden></div></div>
+<div id="stock-status" class="muted">Wyszukiwanie giełdowe wymaga klucza Marketstack skonfigurowanego w Render.</div>
+<div id="stock-detail" class="stock-detail panel"><div class="section-head"><div><div class="eyebrow">PROFIL SPÓŁKI</div><h3 id="stock-title">—</h3></div><span class="live" id="stock-symbol">—</span></div><div class="stock-meta" id="stock-meta"></div><div class="chart-wrap"><canvas id="stock-chart" aria-label="Wykres historycznych cen akcji"></canvas></div><div id="stock-chart-note" class="market-disclaimer"></div></div>
+<p class="market-disclaimer">Notowania mogą być opóźnione i nie są ofertą kupna ani sprzedaży. Darmowy plan Marketstack ma limit 100 zapytań miesięcznie i obejmuje dane EOD; automatyczne odświeżanie co sekundę nie jest włączone. Pokrycie globalne nie oznacza wszystkich istniejących firm ani wszystkich klas akcji.</p>
+</section>
+<section class="panel" id="websearch" style="padding:22px;margin-top:24px"><div class="eyebrow">M-AI / WEB INTELLIGENCE</div><h3>Wyszukiwanie informacji w internecie</h3><p class="desc">Wpisz pytanie, a M-AI pobierze kontekst i źródła z wyszukiwarki. Wyniki są fragmentami stron, nie gwarancją prawdziwości — sprawdzaj datę i źródło.</p><form id="web-search-form" class="market-search"><input id="web-query" placeholder="Czego mam poszukać w internecie?" required maxlength="500"><button type="submit">SZUKAJ W SIECI</button></form><div id="web-status" class="muted">Wymaga klucza Brave Search API skonfigurowanego w Render.</div><article id="web-answer" class="web-result" style="display:none;white-space:pre-wrap;line-height:1.7"></article><div id="web-results" class="search-results"></div></section>
+<section class="panel" id="history" style="padding:22px;margin-top:24px"><div class="section-head"><div><div class="eyebrow">PERSONAL ACTIVITY</div><h3>Historia wyszukiwania</h3></div><button id="history-refresh" type="button">ODŚWIEŻ</button></div><div id="history-list" class="history-list"><span class="muted">Zaloguj się, aby zobaczyć historię.</span></div></section>
+<section class="lower"><article class="panel spending"><div class="eyebrow">PUBLIC INDICATOR</div><h3>Wydatki wojskowe</h3><strong id="spending">—</strong><p>Wyświetlana jest wyłącznie wartość opublikowana w źródle. Jeśli źródło nie podaje liczby, panel pokazuje „Brak danych” — bez szacowania.</p></article>
 <article class="panel assistant" id="assistant"><div class="assistant-title"><div><div class="eyebrow">INTERFEJS KONWERSACYJNY</div><h3>✳ M-AI Assistant</h3></div><span class="live">BETA</span></div>
-<div class="chatlog" id="chatlog"><div class="bubble bot">Witaj w M-AI. Wybierz państwo z listy i zadaj pytanie o dostępne dane publiczne.</div></div><form id="chatform"><input id="question" placeholder="Zadaj pytanie o wybrany kraj..." required><button>WYŚLIJ ↗</button></form></article></section>
+<div class="chatlog" id="chatlog"><div class="bubble bot">Witaj w M-AI. Wybierz państwo z listy i zadaj pytanie o dostępne dane publiczne.</div></div><label style="display:flex;align-items:center;gap:8px;font-size:10px;color:#91a2ac;margin:0 0 10px"><input type="checkbox" id="chat-web-toggle" style="width:auto"> Szukaj też w internecie (wymaga klucza Brave)</label><form id="chatform"><input id="question" placeholder="Zapytaj M-AI o dane lub informacje..." required><button>WYŚLIJ ↗</button></form></article></section>
 <footer>M-AI <span>Projekt edukacyjny • dane mogą być niepełne lub opóźnione</span><a href="https://data.worldbank.org/" target="_blank" rel="noopener">WORLD BANK DATA ↗</a></footer>
 </main></div>
+<div id="auth-cover" class="auth-cover"><div class="auth-card"><div class="eyebrow">M-AI / SECURE ACCESS</div><h2>Witaj w M-AI</h2><p>Załóż konto lub zaloguj się, aby korzystać z giełdy, wyszukiwania internetowego i własnej historii.</p><div class="auth-actions"><button id="show-login" type="button">ZALOGUJ SIĘ</button><button id="show-register" type="button" style="background:#263640;color:#eaf1f5">STWÓRZ KONTO</button></div><form id="auth-form"><input id="auth-username" autocomplete="username" minlength="3" maxlength="32" placeholder="Nazwa użytkownika" required><input id="auth-password" type="password" autocomplete="current-password" minlength="10" maxlength="128" placeholder="Hasło (min. 10 znaków)" required><input id="auth-confirm" class="auth-hidden" type="password" autocomplete="new-password" minlength="10" maxlength="128" placeholder="Powtórz hasło"><button id="auth-submit" type="submit" style="width:100%;margin-top:8px">ZALOGUJ SIĘ</button></form><div id="auth-error" class="auth-error"></div><p class="market-disclaimer">Hasła są przechowywane jako skróty PBKDF2, nie jako zwykły tekst. Nie używaj hasła z innych ważnych kont.</p></div></div>
 <script>
 const $=id=>document.getElementById(id), country=$('country');
 const fmt=n=>n==null?'Brak danych':new Intl.NumberFormat('pl-PL',{maximumFractionDigits:0}).format(n);
 const money=n=>n==null?'Brak danych':'$'+new Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:2}).format(n);
+const economyMeta={gdp_growth:['Wzrost PKB','percent'],gdp_per_capita:['PKB na mieszkańca','money'],inflation:['Inflacja CPI','percent'],unemployment:['Bezrobocie','percent'],exports:['Eksport towarów i usług','money'],imports:['Import towarów i usług','money'],exports_pct:['Eksport / PKB','percent'],imports_pct:['Import / PKB','percent'],fdi:['Inwestycje zagraniczne netto','money'],government_debt:['Dług publiczny / PKB','percent'],agriculture:['Rolnictwo / PKB','percent'],industry:['Przemysł / PKB','percent'],services:['Usługi / PKB','percent'],exchange_rate:['Kurs walutowy','number'],reserves:['Rezerwy międzynarodowe','money'],population_growth:['Przyrost ludności','percent'],urban_population:['Ludność miejska','percent']};
+function renderEconomy(data){const root=$('economy-grid');root.innerHTML='';const indicators=data.indicators||{};Object.entries(economyMeta).forEach(([key,meta])=>{const item=indicators[key];const card=document.createElement('article');card.className='economy-card panel';const label=document.createElement('small');label.textContent=meta[0];const value=document.createElement('strong');let shown='Brak danych';if(item&&item.value!==null){if(meta[1]==='money')shown=money(item.value);else if(meta[1]==='percent')shown=Number(item.value).toLocaleString('pl-PL',{maximumFractionDigits:2})+'%';else shown=Number(item.value).toLocaleString('pl-PL',{maximumFractionDigits:4});}value.textContent=shown;const year=document.createElement('span');year.className='muted';year.textContent=item?'Rok obserwacji: '+item.year:'Brak obserwacji w źródle';card.append(label,value,year);const code=document.createElement('span');code.className='muted';code.textContent='Kod wskaźnika: '+((data.indicator_codes||{})[key]||'—');card.appendChild(code);if((data.indicator_codes||{})[key]){const link=document.createElement('a');link.href='https://data.worldbank.org/indicator/'+data.indicator_codes[key]+'?locations='+encodeURIComponent(data.iso3||data.code);link.target='_blank';link.rel='noopener';link.textContent='Otwórz źródło ↗';link.style='display:inline-block;margin-top:8px;color:var(--mint);font-size:10px';card.appendChild(link);}root.appendChild(card);});const balance=document.createElement('article');balance.className='economy-card panel';const bLabel=document.createElement('small');bLabel.textContent='Saldo eksportu i importu';const bValue=document.createElement('strong');bValue.textContent=data.trade_balance===null?'Brak danych':money(data.trade_balance);const bYear=document.createElement('span');bYear.className='muted';const exp=indicators.exports,imp=indicators.imports;bYear.textContent=exp&&imp?'Obliczenie z eksportu ('+exp.year+') i importu ('+imp.year+')':'Nie można obliczyć bez obu wartości';balance.append(bLabel,bValue,bYear);root.appendChild(balance);}
 async function loadCountries(){
  try{
   const response=await fetch('/api/countries'); if(!response.ok)throw Error('countries');
   const rows=await response.json(), previous=country.value||'PL'; country.innerHTML='';
+  if(!Array.isArray(rows)||!rows.length)throw Error('empty country list');
   rows.forEach(item=>{const option=document.createElement('option');option.value=item.code;option.textContent=item.name;country.appendChild(option);});
   country.value=rows.some(item=>item.code===previous)?previous:(rows.some(item=>item.code==='PL')?'PL':rows[0].code);
-  $('country-count').textContent='Dostępne państwa i gospodarki: '+rows.length;
- }catch(error){$('country-count').textContent='Nie udało się pobrać listy państw. Sprawdź połączenie.';}
+  $('country-count').textContent='Państwa i gospodarki w katalogu World Bank: '+rows.length;
+ }catch(error){$('country-count').textContent='Nie można pobrać pełnego katalogu państw z World Bank API. Odśwież stronę za chwilę.';}
 }
-function refreshProfile(){let name='';try{name=localStorage.getItem('mai-profile-name')||'';}catch(error){}$('profile-label').textContent=name?'Profil: '+name:'Profil: gość';}
-$('profile-toggle').addEventListener('click',()=>{$('profile-panel').style.display='flex';$('profile-input').focus();});
-$('profile-cancel').addEventListener('click',()=>{$('profile-panel').style.display='none';});
-$('profile-save').addEventListener('click',()=>{const name=$('profile-input').value.trim().slice(0,32);try{if(name)localStorage.setItem('mai-profile-name',name);else localStorage.removeItem('mai-profile-name');}catch(error){}refreshProfile();$('profile-panel').style.display='none';});
-refreshProfile();
+let authMode='login';
+function setAuthMode(mode){authMode=mode;$('auth-confirm').classList.toggle('auth-hidden',mode!=='register');$('auth-submit').textContent=mode==='register'?'STWÓRZ KONTO':'ZALOGUJ SIĘ';$('auth-error').textContent='';$('auth-password').autocomplete=mode==='register'?'new-password':'current-password';}
+$('show-login').addEventListener('click',()=>setAuthMode('login'));
+$('show-register').addEventListener('click',()=>setAuthMode('register'));
+async function checkSession(){try{const r=await fetch('/api/me');const d=await r.json();if(r.ok&&d.user){$('auth-cover').classList.add('auth-hidden');$('profile-label').textContent='Zalogowano: '+d.user;loadHistory();}else{$('auth-cover').classList.remove('auth-hidden');}}catch(e){$('auth-error').textContent='Nie można połączyć się z serwerem.';}}
+$('auth-form').addEventListener('submit',async e=>{e.preventDefault();$('auth-error').textContent='';const username=$('auth-username').value.trim(),password=$('auth-password').value,confirm=$('auth-confirm').value;if(authMode==='register'&&password!==confirm){$('auth-error').textContent='Hasła nie są identyczne.';return;}try{const r=await fetch('/api/'+(authMode==='register'?'register':'login'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password,confirm})});const d=await r.json();if(!r.ok)throw Error(d.error||'Nie udało się zalogować.');$('auth-cover').classList.add('auth-hidden');$('profile-label').textContent='Zalogowano: '+d.user;loadHistory();}catch(err){$('auth-error').textContent=err.message;}});
+$('logout-button').addEventListener('click',async()=>{await fetch('/api/logout',{method:'POST'});$('auth-cover').classList.remove('auth-hidden');$('profile-label').textContent='Nie zalogowano';});
+checkSession();
 async function loadCountry(){
  if(!country.value)return;
  $('country-title').textContent=country.options[country.selectedIndex].text;
@@ -211,22 +511,38 @@ async function loadCountry(){
   $('defense').textContent=data.defense_share?Number(data.defense_share.value).toFixed(2)+'%':'Brak danych';$('defense-year').textContent=data.defense_share?'Rok: '+data.defense_share.year:'Brak danych';
   $('personnel').textContent=data.personnel?fmt(data.personnel.value):'Brak danych';$('personnel-year').textContent=data.personnel?'Rok: '+data.personnel.year:'Brak danych';
   $('military-spending').textContent=data.reported_spending!=null?money(data.reported_spending):'Brak danych';
-  $('military-spending-year').textContent=data.military_expenditure?'Rok: '+data.military_expenditure.year:(data.estimated_spending!=null?'Szacunek z PKB':'Brak danych');
+  $('military-spending-year').textContent=data.military_expenditure?'Rok: '+data.military_expenditure.year:'Brak danych w źródle';
   $('personnel-ratio').textContent=data.personnel_per_1000!=null?Number(data.personnel_per_1000).toFixed(2):'Brak danych';
   $('capital').textContent=data.capital||'Brak danych';$('region').textContent=data.region||'Brak danych';$('income-level').textContent=data.income_level||'Brak danych';
   $('land-area').textContent=data.land_area?fmt(data.land_area.value):'Brak danych';$('land-area-year').textContent=data.land_area?'Rok: '+data.land_area.year:'Brak danych';
   $('spending').textContent=data.reported_spending!=null?money(data.reported_spending):'Brak danych';
+  renderEconomy(data);
  }catch(error){['population','gdp','defense','personnel','military-spending','personnel-ratio','capital','region','income-level','land-area','spending'].forEach(id=>$(id).textContent='Niedostępne');$('population-year').textContent='Sprawdź połączenie';}
 }
 country.addEventListener('change',loadCountry);
 $('chatform').addEventListener('submit',async event=>{event.preventDefault();const message=$('question').value.trim();if(!message)return;$('question').value='';await askAssistant(message);});
 async function askAssistant(message){
  addBubble(message,'user');
- try{const response=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({country:country.value,message})});const data=await response.json();addBubble(data.answer,'bot');}
+ try{const response=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({country:country.value,message,web_search:$('chat-web-toggle').checked})});const data=await response.json();addBubble(data.answer,'bot');}
  catch(error){addBubble('Nie udało się połączyć z serwerem. Sprawdź internet.','bot');}
 }
 function addBubble(message,who){const element=document.createElement('div');element.className='bubble '+who;element.textContent=message;$('chatlog').appendChild(element);$('chatlog').scrollTop=$('chatlog').scrollHeight;}
 loadCountries().then(loadCountry);
+
+// Giełda: sugestie z serwera, wykres cen dziennych.
+let stockTimer=null, activeStock=null;
+$('stock-query').addEventListener('input',()=>{clearTimeout(stockTimer);const q=$('stock-query').value.trim();if(q.length<2){$('stock-suggestions').hidden=true;return;}stockTimer=setTimeout(()=>searchStocks(q,false),550);});
+$('stock-search-button').addEventListener('click',()=>searchStocks($('stock-query').value,true));
+async function searchStocks(q,openFirst){if(q.trim().length<2)return;$('stock-status').textContent='Wyszukiwanie spółek…';try{const r=await fetch('/api/stocks/search?q='+encodeURIComponent(q));const d=await r.json();if(!r.ok)throw Error(d.error||'Błąd wyszukiwania');const box=$('stock-suggestions');box.innerHTML='';(d.results||[]).forEach(item=>{const el=document.createElement('div');el.className='suggestion';const name=document.createElement('b');name.textContent=item.name+' ('+item.symbol+')';const meta=document.createElement('small');meta.textContent=[item.exchange,item.country].filter(Boolean).join(' · ');el.append(name,meta);el.addEventListener('click',()=>openStock(item));box.appendChild(el);});box.hidden=!(d.results||[]).length;$('stock-status').textContent=d.results?.length?'Znaleziono '+d.results.length+' wyników. Wybierz firmę.':'Nie znaleziono spółek w katalogu dostawcy.';if(openFirst&&d.results?.length)openStock(d.results[0]);}catch(e){$('stock-status').textContent=e.message;}}
+async function openStock(item){activeStock=item;$('stock-suggestions').hidden=true;$('stock-detail').style.display='block';$('stock-title').textContent=item.name;$('stock-symbol').textContent=item.symbol;$('stock-meta').textContent=[item.exchange,item.country].filter(Boolean).join(' · ')||'Szczegóły spółki zależą od danych dostawcy';$('stock-chart-note').textContent='Pobieranie historii…';try{const r=await fetch('/api/stocks/history?symbol='+encodeURIComponent(item.symbol));const d=await r.json();if(!r.ok)throw Error(d.error||'Brak historii');drawStockChart(d.history||[]);$('stock-chart-note').textContent=(d.note||'')+' Źródło: '+(d.source||'Marketstack')+'. Ostatni dostępny dzień: '+(d.last_updated||'brak danych')+'.';}catch(e){$('stock-chart-note').textContent=e.message;drawStockChart([]);}}
+function drawStockChart(points){const canvas=$('stock-chart');const rect=canvas.getBoundingClientRect();const ratio=window.devicePixelRatio||1;canvas.width=Math.max(300,rect.width*ratio);canvas.height=Math.max(180,rect.height*ratio);const ctx=canvas.getContext('2d');ctx.scale(ratio,ratio);const w=canvas.width/ratio,h=canvas.height/ratio;ctx.clearRect(0,0,w,h);ctx.font='11px Manrope';ctx.fillStyle='#91a2ac';if(!points.length){ctx.fillText('Brak historii do narysowania',12,25);return;}const values=points.map(p=>Number(p.close)).filter(Number.isFinite);if(!values.length){ctx.fillText('Brak poprawnych wartości',12,25);return;}const min=Math.min(...values),max=Math.max(...values),pad=34;for(let i=0;i<4;i++){const y=pad+(h-2*pad)*i/3;ctx.strokeStyle='#263640';ctx.beginPath();ctx.moveTo(pad,y);ctx.lineTo(w-12,y);ctx.stroke();}const range=max-min||1;ctx.beginPath();values.forEach((v,i)=>{const x=pad+(w-pad-16)*(i/Math.max(1,values.length-1));const y=h-pad-(v-min)/range*(h-2*pad);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.strokeStyle='#69e0bd';ctx.lineWidth=2;ctx.stroke();ctx.fillStyle='#eaf1f5';ctx.fillText('Najwyżej: '+max.toFixed(2),pad,16);ctx.fillStyle='#91a2ac';ctx.fillText('Najniżej: '+min.toFixed(2),pad,h-8);}
+window.addEventListener('resize',()=>{if(activeStock)openStock(activeStock);});
+
+// Wyszukiwanie internetowe i historia konta.
+$('web-search-form').addEventListener('submit',async e=>{e.preventDefault();const q=$('web-query').value.trim();if(!q)return;$('web-status').textContent='Wyszukiwanie w internecie…';$('web-results').innerHTML='';try{const r=await fetch('/api/web/search?q='+encodeURIComponent(q));const d=await r.json();if(!r.ok)throw Error(d.error||'Nie udało się wyszukać');renderWebResults(d.results||[],d.answer||'');$('web-status').textContent=d.note||'Wyniki wyszukiwania';loadHistory();}catch(err){$('web-status').textContent=err.message;}});
+function renderWebResults(results,answer=''){const answerBox=$('web-answer');answerBox.style.display=answer?'block':'none';answerBox.textContent=answer;const root=$('web-results');root.innerHTML='';if(!results.length){root.textContent='Brak dodatkowych linków źródłowych.';return;}results.forEach(item=>{const card=document.createElement('article');card.className='web-result';const a=document.createElement('a');a.href=item.url;a.target='_blank';a.rel='noopener noreferrer';a.textContent=item.title||item.url;const p=document.createElement('p');p.textContent=item.snippet||'Brak opisu';const url=document.createElement('small');url.className='muted';url.textContent=item.url;card.append(a,p,url);root.appendChild(card);});}
+$('history-refresh').addEventListener('click',loadHistory);
+async function loadHistory(){try{const r=await fetch('/api/history');const d=await r.json();if(!r.ok)throw Error(d.error||'Zaloguj się');const root=$('history-list');root.innerHTML='';if(!d.items?.length){root.textContent='Brak wcześniejszych wyszukiwań.';return;}d.items.forEach(item=>{const row=document.createElement('div');row.className='history-row';const q=document.createElement('span');q.textContent=item.query;const meta=document.createElement('small');meta.textContent=item.category+' · '+new Date(item.created_at*1000).toLocaleString('pl-PL');row.append(q,meta);root.appendChild(row);});}catch(e){$('history-list').textContent=e.message;}}
 </script></body></html>'''
 
 
@@ -235,6 +551,8 @@ def json_response(handler, payload, status=200):
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(body)))
+    if getattr(handler, "response_cookie", None):
+        handler.send_header("Set-Cookie", handler.response_cookie)
     handler.end_headers()
     handler.wfile.write(body)
 
@@ -242,6 +560,7 @@ def json_response(handler, payload, status=200):
 class MilitaryAIHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
+        params = parse_qs(parsed.query)
         if parsed.path == "/":
             body = PAGE.encode("utf-8")
             self.send_response(200)
@@ -250,8 +569,24 @@ class MilitaryAIHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if parsed.path == "/api/me":
+            user = current_user(self)
+            json_response(self, {"user": user})
+            return
+        if parsed.path == "/api/history":
+            user = require_user(self)
+            if not user:
+                return
+            with db_connect() as conn:
+                rows = conn.execute("SELECT category, query, created_at FROM search_history WHERE username=? ORDER BY id DESC LIMIT 50", (user,)).fetchall()
+            json_response(self, {"items": [dict(row) for row in rows]})
+            return
         if parsed.path == "/api/countries":
-            json_response(self, get_countries())
+            countries = get_countries()
+            if not countries:
+                json_response(self, {"error": "World Bank API jest chwilowo niedostępne"}, 503)
+            else:
+                json_response(self, countries)
             return
         if parsed.path.startswith("/api/country/"):
             code = parsed.path.rsplit("/", 1)[-1].upper()
@@ -261,60 +596,188 @@ class MilitaryAIHandler(BaseHTTPRequestHandler):
             else:
                 json_response(self, data)
             return
+        if parsed.path == "/api/stocks/search":
+            user = require_user(self)
+            if not user:
+                return
+            query = params.get("q", [""])[0].strip()
+            if len(query) < 2:
+                json_response(self, {"results": []})
+                return
+            try:
+                results = stock_search(query)
+                save_history(user, "Giełda", query)
+                json_response(self, {"results": results, "source": "Marketstack"})
+            except Exception as exc:
+                json_response(self, {"error": str(exc)}, 503)
+            return
+        if parsed.path == "/api/stocks/history":
+            user = require_user(self)
+            if not user:
+                return
+            symbol = params.get("symbol", [""])[0].strip()
+            if not re.fullmatch(r"[A-Za-z0-9.\-_^]{1,30}", symbol):
+                json_response(self, {"error": "Nieprawidłowy symbol spółki."}, 400)
+                return
+            try:
+                json_response(self, stock_history(symbol))
+            except Exception as exc:
+                json_response(self, {"error": str(exc)}, 503)
+            return
+        if parsed.path == "/api/web/search":
+            user = require_user(self)
+            if not user:
+                return
+            query = params.get("q", [""])[0].strip()
+            if len(query) < 2:
+                json_response(self, {"error": "Wpisz dłuższe zapytanie."}, 400)
+                return
+            if is_restricted_search(query):
+                json_response(self, {"error": "M-AI nie wyszukuje instrukcji, zakupu ani używania broni lub treści ułatwiających przemoc. Możesz pytać o ogólną historię, bezpieczeństwo i publiczne dane państw."}, 403)
+                return
+            try:
+                result = brave_context(query)
+                save_history(user, "Internet", query)
+                json_response(self, result)
+            except Exception as exc:
+                json_response(self, {"error": str(exc)}, 503)
+            return
         json_response(self, {"error": "Nie znaleziono strony"}, 404)
 
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length < 0 or length > 100_000:
+            raise ValueError("Nieprawidłowy rozmiar danych.")
+        return json.loads(self.rfile.read(length).decode("utf-8"))
+
     def do_POST(self):
-        if urlparse(self.path).path != "/api/chat":
+        path = urlparse(self.path).path
+        if path in ("/api/register", "/api/login"):
+            try:
+                body = self._read_json()
+            except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+                json_response(self, {"error": "Nieprawidłowe dane."}, 400)
+                return
+            username = str(body.get("username", "")).strip()
+            password = str(body.get("password", ""))
+            confirm = str(body.get("confirm", ""))
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{3,32}", username):
+                json_response(self, {"error": "Nazwa musi mieć 3–32 znaki: litery, cyfry, kropka, myślnik lub podkreślenie."}, 400)
+                return
+            if len(password) < 10 or len(password) > 128:
+                json_response(self, {"error": "Hasło musi mieć od 10 do 128 znaków."}, 400)
+                return
+            try:
+                with db_connect() as conn:
+                    if path == "/api/register":
+                        if password != confirm:
+                            json_response(self, {"error": "Hasła nie są identyczne."}, 400)
+                            return
+                        salt = secrets.token_hex(16)
+                        digest = password_digest(password, salt)
+                        conn.execute("INSERT INTO users(username, salt, password_hash, created_at) VALUES(?,?,?,?)", (username, salt, digest, int(time.time())))
+                    else:
+                        row = conn.execute("SELECT username, salt, password_hash FROM users WHERE username=? COLLATE NOCASE", (username,)).fetchone()
+                        if not row or not hmac.compare_digest(password_digest(password, row["salt"]), row["password_hash"]):
+                            json_response(self, {"error": "Nieprawidłowa nazwa użytkownika lub hasło."}, 401)
+                            return
+                        username = row["username"]
+                create_session(self, username)
+                json_response(self, {"user": username})
+            except sqlite3.IntegrityError:
+                json_response(self, {"error": "Ta nazwa użytkownika jest już zajęta."}, 409)
+            except sqlite3.Error:
+                json_response(self, {"error": "Błąd bazy danych. Sprawdź konfigurację pamięci trwałej."}, 500)
+            return
+        if path == "/api/logout":
+            cookie = SimpleCookie()
+            cookie.load(self.headers.get("Cookie", ""))
+            morsel = cookie.get("mai_session")
+            if morsel:
+                token_hash = hashlib.sha256(morsel.value.encode("utf-8")).hexdigest()
+                with db_connect() as conn:
+                    conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
+            secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
+            self.response_cookie = "mai_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0" + secure
+            json_response(self, {"ok": True})
+            return
+        if path != "/api/chat":
             json_response(self, {"error": "Nie znaleziono endpointu"}, 404)
             return
+        user = require_user(self)
+        if not user:
+            return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+            body = self._read_json()
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
             json_response(self, {"answer": "Nieprawidłowe dane wysłane do czatu."}, 400)
             return
 
         code = str(body.get("country", "PL")).upper()
-        question = str(body.get("message", "")).strip().lower()
+        question_original = str(body.get("message", "")).strip()[:500]
+        question = question_original.lower()
+        if not question_original:
+            json_response(self, {"answer": "Wpisz pytanie."}, 400)
+            return
+        save_history(user, "Asystent", question_original)
+
+        # Gdy użytkownik włączy wyszukiwanie, M-AI dołącza rzeczywiste źródła z sieci.
+        if body.get("web_search"):
+            if is_restricted_search(question_original):
+                json_response(self, {"answer": "M-AI nie wyszukuje instrukcji, zakupu ani używania broni lub treści ułatwiających przemoc. Mogę pomóc w ogólnej historii, bezpieczeństwie i publicznych danych państw."}, 403)
+                return
+            try:
+                result = brave_context(question_original)
+                answer = result.get("answer") or "Brave Answers nie zwrócił odpowiedzi."
+                if result["results"]:
+                    answer += "\n\nŹRÓDŁA DO SPRAWDZENIA\n" + "\n".join(
+                        f"{i+1}. {item['title']} — {item['url']}" for i, item in enumerate(result["results"][:5])
+                    )
+                answer += "\n\nSprawdź publikacje źródłowe i ich daty. To informacja edukacyjna, nie porada inwestycyjna."
+                json_response(self, {"answer": answer, "sources": result["results"]})
+            except Exception as exc:
+                json_response(self, {"answer": str(exc)}, 503)
+            return
+
         data = country_data(code)
         if data is None:
             json_response(self, {"answer": "Wybierz państwo z listy."})
             return
 
         def show(item, suffix=""):
-            return "Brak danych w World Bank" if not item else f"{item['value']:,.0f}{suffix} (rok {item['year']})"
+            return "Brak danych w World Bank" if not item else f"{item['value']:,.2f}{suffix} (rok {item['year']})"
 
+        indicators = data.get("indicators", {})
+        def economy_line(key, label, suffix=""):
+            return f"{label}: {show(indicators.get(key), suffix)}"
+
+        economy_report = "\n".join([
+            economy_line("gdp_growth", "Wzrost PKB", "%"), economy_line("gdp_per_capita", "PKB na mieszkańca", " USD"),
+            economy_line("inflation", "Inflacja CPI", "%"), economy_line("unemployment", "Bezrobocie", "%"),
+            economy_line("exports", "Eksport towarów i usług", " USD"), economy_line("imports", "Import towarów i usług", " USD"),
+            economy_line("government_debt", "Dług publiczny", "% PKB"), economy_line("fdi", "Inwestycje zagraniczne netto", " USD"),
+            economy_line("agriculture", "Rolnictwo — udział w PKB", "%"), economy_line("industry", "Przemysł — udział w PKB", "%"),
+            economy_line("services", "Usługi — udział w PKB", "%"),
+        ])
         if any(word in question for word in ["pełny", "raport", "wszystkie", "kraj"]):
             ratio = f"{data['personnel_per_1000']:.2f}" if data["personnel_per_1000"] is not None else "brak danych"
-            answer = (
-                f"RAPORT: {data['name']}\n\n"
-                f"Ludność: {show(data['population'])}\n"
-                f"PKB: {show(data['gdp'], ' USD')}\n"
-                f"Wydatki wojskowe: {show(data['defense_share'], '%')}\n"
-                f"Wydatki wojskowe w USD: {show(data['military_expenditure'], ' USD')}\n"
-                f"Personel wojskowy: {show(data['personnel'])}\n"
-                f"Powierzchnia: {show(data['land_area'], ' km²')}\n"
-                f"Stolica: {data['capital']}\nRegion: {data['region']}\n"
-                f"Personel na 1000 mieszkańców: {ratio}\n\n"
-                "Ogólne obszary obronności: siły lądowe, powietrzne i morskie (jeśli państwo je posiada), "
-                "logistyka, łączność, szkolenie, medycyna i wsparcie.\n\n"
-                "Źródło danych liczbowych: World Bank API. Lata są podane przy wskaźnikach. "
-                "Brakujące wartości nie są zgadywane."
-            )
+            answer = (f"RAPORT PUBLICZNY: {data['name']}\n\nLudność: {show(data['population'])}\nPKB: {show(data['gdp'], ' USD')}\n"
+                      f"Wydatki wojskowe: {show(data['defense_share'], '%')}\nWydatki wojskowe w USD: {show(data['military_expenditure'], ' USD')}\n"
+                      f"Personel wojskowy: {show(data['personnel'])}\nPowierzchnia: {show(data['land_area'], ' km²')}\nStolica: {data['capital']}\nRegion: {data['region']}\n"
+                      f"Personel na 1000 mieszkańców: {ratio}\n\nGOSPODARKA\n{economy_report}\n\nŹródło: World Bank. Każdy wskaźnik ma swój rok obserwacji.")
+        elif any(word in question for word in ["inflac", "bezroboc", "eksport", "import", "dług", "inwestyc", "przemysł", "rolnictw", "usług", "wzrost", "gospodar", "ekonom", "pkb na mieszkańca"]):
+            answer = f"DANE GOSPODARCZE — {data['name']}\n{economy_report}\n\nŹródło: World Bank. Brakujące obserwacje są oznaczone jako brak danych."
         elif any(word in question for word in ["ludność", "popul", "mieszkań"]):
             answer = f"Ludność kraju {data['name']}: {show(data['population'])}."
         elif any(word in question for word in ["żołnier", "personel", "wojsko", "wojskowych"]):
-            answer = f"Personel wojskowy: {show(data['personnel'])}."
+            answer = f"Personel wojskowy: {show(data['personnel'])}. To zagregowany wskaźnik publiczny."
         elif any(word in question for word in ["budżet", "wydatk", "pieni", "obron"]):
             answer = f"Wydatki wojskowe: {show(data['military_expenditure'], ' USD')}; udział w PKB: {show(data['defense_share'], '%')}."
-        elif any(word in question for word in ["pkb", "gospodar", "ekonom"]):
-            answer = f"PKB: {show(data['gdp'], ' USD')}."
+        elif "pkb" in question:
+            answer = f"PKB: {show(data['gdp'], ' USD')}\nPKB na mieszkańca: {show(indicators.get('gdp_per_capita'), ' USD')}\nWzrost PKB: {show(indicators.get('gdp_growth'), '%')}."
         else:
-            answer = (
-                f"Wybrane państwo: {data['name']}. M-AI prezentuje publiczne dane o ludności, PKB, "
-                "wydatkach wojskowych, personelu, powierzchni, stolicy i regionie. "
-                "Możesz poprosić o pełny raport albo o jeden z tych wskaźników."
-            )
+            answer = (f"Wybrane państwo: {data['name']}. M-AI może pokazać publiczne dane o gospodarce i obronności. "
+                      "Aby wyszukać aktualne informacje w internecie, zaznacz opcję „Szukaj też w internecie” pod polem czatu.")
         json_response(self, {"answer": answer})
 
     def log_message(self, log_format, *args):
