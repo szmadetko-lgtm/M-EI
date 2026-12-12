@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: military-intelligence-ai
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: ""
+    startCommand: "python app.py"
+    healthCheckPath: /
