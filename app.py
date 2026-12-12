@@ -14,6 +14,7 @@ import hashlib
 import secrets
 import hmac
 import re
+import xml.etree.ElementTree as ET
 from http.cookies import SimpleCookie
 from concurrent.futures import ThreadPoolExecutor
 
@@ -97,7 +98,7 @@ def get_countries():
     if COUNTRY_LIST_CACHE is not None and time.time() - COUNTRY_LIST_CACHE_AT < 3600:
         return COUNTRY_LIST_CACHE
 
-    url = "https://api.worldbank.org/v2/pl/country?" + urlencode({"format": "json", "per_page": 400})
+    url = "https://api.worldbank.org/v2/country?" + urlencode({"format": "json", "per_page": 400})
     try:
         payload = fetch_json(url)
         rows = payload[1] if isinstance(payload, list) and len(payload) > 1 and payload[1] else []
@@ -128,14 +129,15 @@ def get_countries():
 def latest_value(country_code, indicator):
     url = (
         f"https://api.worldbank.org/v2/country/{country_code}/indicator/{indicator}?"
-        + urlencode({"format": "json", "per_page": 20})
+        + urlencode({"format": "json", "per_page": 1000})
     )
     try:
-        payload = fetch_json(url, timeout=10)
+        payload = fetch_json(url, timeout=15)
         rows = payload[1] if isinstance(payload, list) and len(payload) > 1 and payload[1] else []
-        for row in rows:
-            if row.get("value") is not None:
-                return {"value": row["value"], "year": row.get("date", "")}
+        available = [row for row in rows if row.get("value") is not None]
+        if available:
+            row = max(available, key=lambda item: int(item.get("date") or 0))
+            return {"value": row["value"], "year": row.get("date", "")}
     except (URLError, HTTPError, TimeoutError, ValueError, TypeError, OSError):
         pass
     return None
@@ -322,35 +324,77 @@ def stock_search(query):
 
 
 def stock_history(symbol):
-    """Dzienna historia ze Stooq. To nie są notowania na żywo."""
+    """Historia dzienna. Próbuje Stooq, a następnie publiczny wykres Yahoo Finance.
+    Dane są historyczne/opóźnione, nie są gwarantowanymi notowaniami na żywo.
+    """
     symbol = symbol.strip()[:40]
     cache_key = symbol.casefold()
     cached = STOCK_CHART_CACHE.get(cache_key)
     if cached and time.time() - cached[0] < 1800:
         return cached[1]
-    # SEC ticker -> Stooq US ticker; suffix may not exist for every security.
+
+    errors = []
+    # Źródło 1: Stooq (CSV)
     stooq_symbol = symbol.lower()
     if not stooq_symbol.endswith((".us", ".uk", ".de", ".pl")):
         stooq_symbol = stooq_symbol.replace(".", "-") + ".us"
-    url = "https://stooq.com/q/d/l/?" + urlencode({"s": stooq_symbol, "i": "d"})
-    request = Request(url, headers={"User-Agent": "Mozilla/5.0 M-AI educational project"})
-    with urlopen(request, timeout=20) as response:
-        raw = response.read().decode("utf-8", errors="replace")
-    lines = raw.strip().splitlines()
-    history = []
-    if len(lines) > 1 and lines[0].lower().startswith("date,"):
-        for line in lines[1:]:
-            parts = line.split(",")
-            if len(parts) >= 5:
-                try:
-                    history.append({"date": parts[0], "close": float(parts[4]), "volume": int(float(parts[5])) if len(parts)>5 and parts[5] else None, "currency": ""})
-                except (ValueError, TypeError):
+    try:
+        url = "https://stooq.com/q/d/l/?" + urlencode({"s": stooq_symbol, "i": "d"})
+        request = Request(url, headers={"User-Agent": "Mozilla/5.0 M-AI educational project", "Accept": "text/csv,*/*"})
+        with urlopen(request, timeout=15) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+        lines = raw.strip().splitlines()
+        history = []
+        if len(lines) > 1 and lines[0].lower().startswith("date,"):
+            for line in lines[1:]:
+                parts = line.split(",")
+                if len(parts) >= 5:
+                    try:
+                        history.append({"date": parts[0], "close": float(parts[4]), "volume": int(float(parts[5])) if len(parts)>5 and parts[5] else None, "currency": ""})
+                    except (ValueError, TypeError):
+                        continue
+        if history:
+            result = {"symbol": symbol.upper(), "history": history[-180:], "source": "Stooq",
+                      "last_updated": history[-1]["date"],
+                      "note": "Historyczne notowania dzienne ze Stooq. Nie są to dane na żywo; dostępność zależy od symbolu i rynku."}
+            STOCK_CHART_CACHE[cache_key] = (time.time(), result)
+            return result
+        errors.append("Stooq nie zwrócił serii dla tego symbolu")
+    except Exception as exc:
+        errors.append("Stooq: " + str(exc)[:180])
+
+    # Źródło 2: Yahoo Finance chart endpoint (bez klucza; endpoint nieoficjalny i może ograniczać ruch).
+    yahoo_symbol = symbol.upper().replace(".", "-")
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        try:
+            url = f"https://{host}/v8/finance/chart/{yahoo_symbol}?" + urlencode({"range": "1y", "interval": "1d"})
+            request = Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36", "Accept": "application/json"})
+            payload = fetch_json_request(request, timeout=18)
+            chart = (payload.get("chart") or {})
+            if chart.get("error"):
+                raise RuntimeError(str(chart["error"].get("description") or "Błąd dostawcy danych"))
+            item = (chart.get("result") or [None])[0]
+            if not item:
+                raise RuntimeError("Brak historii dla symbolu")
+            timestamps = item.get("timestamp") or []
+            quotes = (((item.get("indicators") or {}).get("quote") or [{}])[0])
+            closes = quotes.get("close") or []
+            history = []
+            for stamp, close in zip(timestamps, closes):
+                if close is None:
                     continue
-    history = history[-180:]
-    result = {"symbol": symbol.upper(), "history": history, "source": "Stooq", "last_updated": history[-1]["date"] if history else None,
-              "note": "Historyczne notowania dzienne ze Stooq. Nie są to dane na żywo; dostępność zależy od symbolu i rynku. Brak wykresu oznacza, że Stooq nie udostępnia tej serii."}
-    STOCK_CHART_CACHE[cache_key] = (time.time(), result)
-    return result
+                history.append({"date": time.strftime("%Y-%m-%d", time.gmtime(stamp)), "close": float(close), "volume": None, "currency": (item.get("meta") or {}).get("currency", "")})
+            if not history:
+                raise RuntimeError("Dostawca nie zwrócił notowań zamknięcia")
+            result = {"symbol": symbol.upper(), "history": history[-180:], "source": "Yahoo Finance",
+                      "last_updated": history[-1]["date"],
+                      "note": "Historyczne notowania dzienne z Yahoo Finance. Źródło może ograniczać automatyczne zapytania; dane nie są gwarantowane jako czasu rzeczywistego."}
+            STOCK_CHART_CACHE[cache_key] = (time.time(), result)
+            return result
+        except Exception as exc:
+            errors.append(host + ": " + str(exc)[:180])
+
+    raise RuntimeError("Nie udało się pobrać historii tej spółki. " + " | ".join(errors))
 
 
 def is_restricted_search(query):
@@ -385,27 +429,79 @@ class SearchHTMLParser(__import__("html.parser", fromlist=["HTMLParser"]).HTMLPa
             self.capture=None
 
 
+def _normalise_search_url(url):
+    url = (url or "").strip()
+    if url.startswith("//"):
+        url = "https:" + url
+    parsed = urlparse(url)
+    if "duckduckgo.com" in (parsed.netloc or ""):
+        target = parse_qs(parsed.query).get("uddg", [""])[0]
+        if target.startswith("http"):
+            return target
+    return url
+
+
+def _bing_rss_results(query):
+    """Awaryjny odczyt publicznego kanału RSS wyszukiwarki Bing."""
+    url = "https://www.bing.com/search?" + urlencode({"q": query, "format": "rss"})
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; MAIResearch/1.0)", "Accept": "application/rss+xml, application/xml, text/xml"})
+    with urlopen(request, timeout=18) as response:
+        raw = response.read()
+    root = ET.fromstring(raw)
+    results = []
+    for item in root.findall(".//item")[:7]:
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        snippet = re.sub(r"<[^>]+>", " ", item.findtext("description") or "")
+        snippet = re.sub(r"\s+", " ", snippet).strip()
+        if title and link.startswith("http"):
+            results.append({"title": title, "url": link, "snippet": snippet})
+    return results
+
+
 def brave_context(query):
-    """Darmowe wyszukiwanie DDG. To wyniki i fragmenty stron, nie LLM."""
+    """Bezpłatne wyszukiwanie stron: DuckDuckGo, z awaryjnym Bing RSS."""
     query = query.strip()[:500]
     key = query.casefold()
     cached = WEB_SEARCH_CACHE.get(key)
     if cached and time.time() - cached[0] < 600:
         return cached[1]
-    url = "https://html.duckduckgo.com/html/?" + urlencode({"q": query})
-    request = Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; M-AI educational research)"})
-    with urlopen(request, timeout=25) as response:
-        html = response.read().decode("utf-8", errors="replace")
-    parser = SearchHTMLParser(); parser.feed(html)
-    results = parser.results[:7]
+
+    errors = []
+    results = []
+    # DuckDuckGo ma dwa publiczne widoki HTML; próbujemy obu.
+    for host, path in (("html.duckduckgo.com", "/html/"), ("lite.duckduckgo.com", "/lite/")):
+        try:
+            url = f"https://{host}{path}?" + urlencode({"q": query})
+            request = Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36", "Accept": "text/html,application/xhtml+xml"})
+            with urlopen(request, timeout=18) as response:
+                html = response.read().decode("utf-8", errors="replace")
+            parser = SearchHTMLParser()
+            parser.feed(html)
+            results = parser.results[:7]
+            for item in results:
+                item["url"] = _normalise_search_url(item.get("url"))
+            results = [item for item in results if item.get("url", "").startswith("http")]
+            if results:
+                break
+            errors.append(host + ": brak czytelnych wyników")
+        except Exception as exc:
+            errors.append(host + ": " + str(exc)[:160])
+
+    if not results:
+        try:
+            results = _bing_rss_results(query)
+        except Exception as exc:
+            errors.append("Bing RSS: " + str(exc)[:160])
+
     answer = "Wyniki wyszukiwania internetowego dla: " + query + "\n\n"
     if results:
-        answer += "Poniżej znajdują się znalezione strony i ich fragmenty. M-AI nie generuje tu odpowiedzi przez płatny model AI — przeczytaj źródła i porównaj informacje.\n\n"
+        answer += "Poniżej znajdują się znalezione strony i ich fragmenty. Sprawdź datę publikacji i wiarygodność źródła.\n\n"
         answer += "\n\n".join(f"{i+1}. {item['title']}\n{item['snippet'] or 'Otwórz stronę, aby przeczytać treść.'}" for i,item in enumerate(results))
     else:
-        answer += "Wyszukiwarka nie zwróciła czytelnych wyników. Spróbuj krótszego zapytania lub otwórz wyszukiwarkę bezpośrednio."
-    result = {"query":query,"answer":answer,"results":results,"source":"DuckDuckGo HTML Search",
-              "note":"Bezpłatne wyszukiwanie internetowe. To fragmenty wyników, nie pełna analiza ani odpowiedź wygenerowana przez model językowy. Sprawdzaj daty i wiarygodność stron."}
+        answer += "Nie udało się pobrać wyników z dostępnych bezpłatnych źródeł.\n" + "\n".join(errors)
+    result = {"query":query,"answer":answer,"results":results,"source":"DuckDuckGo / Bing RSS",
+              "note":"Wyniki pochodzą z bezpłatnych wyszukiwarek. To odnośniki i krótkie fragmenty stron, nie pełna analiza ani odpowiedź wygenerowana przez model AI."}
     WEB_SEARCH_CACHE[key]=(time.time(),result)
     return result
 
@@ -473,17 +569,17 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 <article class="stat panel"><span class="stat-icon">⌖</span><small>STOLICA</small><strong id="capital">—</strong><span class="muted">Dane World Bank</span></article>
 <article class="stat panel"><span class="stat-icon">▦</span><small>POWIERZCHNIA (KM²)</small><strong id="land-area">—</strong><span class="muted" id="land-area-year">Ładowanie</span></article></div></section>
 <section class="panel" style="padding:22px;margin-top:24px" id="economy"><div class="eyebrow">ECONOMIC INTELLIGENCE / WORLD BANK</div><h3>Rozbudowany profil gospodarki</h3><p class="desc">Poniższe wartości są pobierane z publicznych szeregów danych Banku Światowego. Każda liczba ma własny rok obserwacji. Różne wskaźniki mogą pochodzić z różnych lat — nie należy traktować ich jako jednego pomiaru w tym samym czasie.</p><div class="economy-grid" id="economy-grid"><div class="economy-card panel"><small>STATUS DANYCH</small><strong>Wczytywanie…</strong><span class="muted">Łączenie z World Bank API</span></div></div><div class="source-line">Źródło: <a href="https://data.worldbank.org/" target="_blank" rel="noopener">World Bank Open Data</a> · <a href="https://datahelpdesk.worldbank.org/knowledgebase/articles/889392" target="_blank" rel="noopener">dokumentacja API</a>. Brak wartości oznacza brak dostępnej obserwacji, a nie zero.</div></section>
-<section class="panel" style="padding:20px;margin-top:24px"><div class="eyebrow">PROFIL PAŃSTWA</div><h3>Informacje ogólne</h3><div class="details" style="margin-top:14px"><div><small>REGION</small><b id="region">—</b></div><div><small>GRUPA DOCHODOWA</small><b id="income-level">—</b></div></div><p class="desc">Raport obejmuje ludność, gospodarkę, wydatki wojskowe, personel wojskowy, powierzchnię i podstawowe informacje o państwie. Wartości pochodzą z publicznych baz danych; rok obserwacji jest wyświetlany przy każdym wskaźniku.</p><p class="disclaimer">Dane mogą być niepełne lub opóźnione. Wydatki wojskowe i liczebność personelu są wskaźnikami ogólnymi, a nie opisem gotowości lub rozmieszczenia sił.</p></section>
+<section class="panel" style="padding:20px;margin-top:24px"><div class="eyebrow">PROFIL PAŃSTWA</div><h3>Informacje ogólne</h3><div class="details" style="margin-top:14px"><div><small>REGION</small><b id="region">—</b></div><div><small>GRUPA DOCHODOWA</small><b id="income-level">—</b></div></div><p class="desc">Raport obejmuje ludność, gospodarkę, wydatki wojskowe, personel wojskowy, powierzchnię i podstawowe informacje o państwie. Wartości pochodzą z publicznych baz danych; rok obserwacji jest wyświetlany przy każdym wskaźniku. Seria personelu wojskowego w World Bank kończy się na 2020 r., więc nie jest aktualnym stanem liczebności.</p><p class="disclaimer">Dane mogą być niepełne lub opóźnione. Wydatki wojskowe i liczebność personelu są wskaźnikami ogólnymi, a nie opisem gotowości lub rozmieszczenia sił.</p></section>
 <section class="panel" style="padding:20px;margin-top:24px"><div class="eyebrow">STRUKTURA OBRONNA — W UJĘCIU OGÓLNYM</div><h3>Główne obszary działalności</h3><div class="grid" style="margin-top:14px"><article class="item panel"><h4>Siły lądowe</h4><p class="desc">Odpowiadają ogólnie za zadania obronne na obszarze lądowym.</p></article><article class="item panel"><h4>Siły powietrzne</h4><p class="desc">Zajmują się ochroną przestrzeni powietrznej, transportem i wsparciem ratownictwa.</p></article><article class="item panel"><h4>Siły morskie</h4><p class="desc">W państwach nadmorskich wspierają bezpieczeństwo morskie i ochronę żeglugi.</p></article><article class="item panel"><h4>Wsparcie i logistyka</h4><p class="desc">Obejmują łączność, szkolenie, opiekę medyczną, transport i utrzymanie infrastruktury.</p></article></div></section>
 <section class="panel" id="markets" style="padding:22px;margin-top:24px">
 <div class="eyebrow">GLOBAL EQUITY MARKETS</div><h3>Giełdy i notowania spółek</h3>
-<p class="desc">Wyszukuj spółki według nazwy lub symbolu, otwieraj wykresy dziennych cen zamknięcia i sprawdzaj rynek notowania. Katalog spółek pochodzi z publicznego pliku SEC (spółki raportujące w USA), a historia cen ze Stooq. To nie obejmuje wszystkich firm i nie są to notowania na żywo.</p>
+<p class="desc">Wyszukuj spółki według nazwy lub symbolu, otwieraj wykresy dziennych cen zamknięcia i sprawdzaj rynek notowania. Katalog spółek pochodzi z publicznego pliku SEC (spółki raportujące w USA), a historię cen aplikacja próbuje pobrać ze Stooq, a następnie z Yahoo Finance. To nie obejmuje wszystkich firm i nie są to notowania na żywo.</p>
 <div class="market-search"><input id="stock-query" autocomplete="off" placeholder="Wpisz nazwę firmy lub ticker, np. Apple / AAPL"><button id="stock-search-button" type="button">SZUKAJ</button><div id="stock-suggestions" class="suggestions" hidden></div></div>
 <div id="stock-status" class="muted">Darmowa wyszukiwarka spółek USA — bez klucza API.</div>
 <div id="stock-detail" class="stock-detail panel"><div class="section-head"><div><div class="eyebrow">PROFIL SPÓŁKI</div><h3 id="stock-title">—</h3></div><span class="live" id="stock-symbol">—</span></div><div class="stock-meta" id="stock-meta"></div><div class="chart-wrap"><canvas id="stock-chart" aria-label="Wykres historycznych cen akcji"></canvas></div><div id="stock-chart-note" class="market-disclaimer"></div></div>
-<p class="market-disclaimer">Notowania mogą być opóźnione i nie są ofertą kupna ani sprzedaży. Źródła: SEC Company Tickers (katalog spółek raportujących w USA) i Stooq (historia dzienna). Brak notowań na żywo; nie wszystkie instrumenty i giełdy są dostępne.</p>
+<p class="market-disclaimer">Notowania mogą być opóźnione i nie są ofertą kupna ani sprzedaży. Źródła: SEC Company Tickers (katalog spółek raportujących w USA), Stooq i awaryjnie Yahoo Finance (historia dzienna). Brak gwarancji notowań na żywo; nie wszystkie symbole i giełdy są dostępne.</p>
 </section>
-<section class="panel" id="websearch" style="padding:22px;margin-top:24px"><div class="eyebrow">M-AI / WEB INTELLIGENCE</div><h3>Wyszukiwanie informacji w internecie</h3><p class="desc">Wpisz pytanie, a M-AI pobierze kontekst i źródła z wyszukiwarki. Wyniki są fragmentami stron, nie gwarancją prawdziwości — sprawdzaj datę i źródło.</p><form id="web-search-form" class="market-search"><input id="web-query" placeholder="Czego mam poszukać w internecie?" required maxlength="500"><button type="submit">SZUKAJ W SIECI</button></form><div id="web-status" class="muted">Darmowe wyszukiwanie DuckDuckGo; wyniki są fragmentami stron, bez generatywnego modelu AI.</div><article id="web-answer" class="web-result" style="display:none;white-space:pre-wrap;line-height:1.7"></article><div id="web-results" class="search-results"></div></section>
+<section class="panel" id="websearch" style="padding:22px;margin-top:24px"><div class="eyebrow">M-AI / WEB INTELLIGENCE</div><h3>Wyszukiwanie informacji w internecie</h3><p class="desc">Wpisz pytanie, a M-AI pobierze kontekst i źródła z wyszukiwarki. Wyniki są fragmentami stron, nie gwarancją prawdziwości — sprawdzaj datę i źródło.</p><form id="web-search-form" class="market-search"><input id="web-query" placeholder="Czego mam poszukać w internecie?" required maxlength="500"><button type="submit">SZUKAJ W SIECI</button></form><div id="web-status" class="muted">Darmowe wyszukiwanie DuckDuckGo z awaryjnym źródłem RSS; wyniki są fragmentami stron, bez generatywnego modelu AI.</div><article id="web-answer" class="web-result" style="display:none;white-space:pre-wrap;line-height:1.7"></article><div id="web-results" class="search-results"></div></section>
 <section class="panel" id="history" style="padding:22px;margin-top:24px"><div class="section-head"><div><div class="eyebrow">PERSONAL ACTIVITY</div><h3>Historia wyszukiwania</h3></div><button id="history-refresh" type="button">ODŚWIEŻ</button></div><div id="history-list" class="history-list"><span class="muted">Zaloguj się, aby zobaczyć historię.</span></div></section>
 <section class="lower"><article class="panel spending"><div class="eyebrow">PUBLIC INDICATOR</div><h3>Wydatki wojskowe</h3><strong id="spending">—</strong><p>Wyświetlana jest wyłącznie wartość opublikowana w źródle. Jeśli źródło nie podaje liczby, panel pokazuje „Brak danych” — bez szacowania.</p></article>
 <article class="panel assistant" id="assistant"><div class="assistant-title"><div><div class="eyebrow">INTERFEJS KONWERSACYJNY</div><h3>✳ M-AI Assistant</h3></div><span class="live">BETA</span></div>
