@@ -192,8 +192,9 @@ def country_data(code):
 # --- Konta, sesje i historia (SQLite) ---
 DB_PATH = os.environ.get("MAI_DB_PATH", "mai.sqlite3")
 SESSION_DAYS = 30
-MARKETSTACK_API_KEY = os.environ.get("MARKETSTACK_API_KEY", "").strip()
-BRAVE_API_KEY = os.environ.get("BRAVE_API_KEY", "").strip()
+# Bezpłatne źródła publiczne; nie wymagają kluczy API.
+SEC_TICKERS_CACHE = None
+SEC_TICKERS_CACHE_AT = 0
 STOCK_SEARCH_CACHE = {}
 STOCK_CHART_CACHE = {}
 WEB_SEARCH_CACHE = {}
@@ -280,13 +281,26 @@ def save_history(username, category, query):
         conn.execute("DELETE FROM search_history WHERE username=? AND id NOT IN (SELECT id FROM search_history WHERE username=? ORDER BY id DESC LIMIT 100)", (username, username))
 
 
-def marketstack_request(endpoint, params=None):
-    if not MARKETSTACK_API_KEY:
-        raise RuntimeError("Brak klucza MARKETSTACK_API_KEY w ustawieniach Render.")
-    query = dict(params or {})
-    query["access_key"] = MARKETSTACK_API_KEY
-    url = "https://api.apilayer.net/marketstack/v2/" + endpoint.lstrip("/") + "?" + urlencode(query)
-    return fetch_json(url, timeout=18)
+def get_sec_tickers():
+    """Publiczny katalog spółek z SEC (głównie rynek USA), bez klucza API."""
+    global SEC_TICKERS_CACHE, SEC_TICKERS_CACHE_AT
+    if SEC_TICKERS_CACHE is not None and time.time() - SEC_TICKERS_CACHE_AT < 86400:
+        return SEC_TICKERS_CACHE
+    url = "https://www.sec.gov/files/company_tickers_exchange.json"
+    request = Request(url, headers={"User-Agent": "M-AI educational project contact: public-data@example.com", "Accept": "application/json"})
+    payload = fetch_json_request(request, timeout=25)
+    fields = payload.get("fields", [])
+    rows = payload.get("data", [])
+    records = []
+    for row in rows:
+        item = dict(zip(fields, row))
+        ticker = str(item.get("ticker") or "").strip().upper()
+        name = str(item.get("name") or "").strip()
+        if ticker and name:
+            records.append({"symbol": ticker, "name": name, "exchange": item.get("exchange") or "USA", "country": "USA", "stooq_symbol": ticker.lower().replace(".", "-") + ".us"})
+    SEC_TICKERS_CACHE = records
+    SEC_TICKERS_CACHE_AT = time.time()
+    return records
 
 
 def stock_search(query):
@@ -295,38 +309,48 @@ def stock_search(query):
         return []
     key = query.casefold()
     cached = STOCK_SEARCH_CACHE.get(key)
-    if cached and time.time() - cached[0] < 900:
+    if cached and time.time() - cached[0] < 3600:
         return cached[1]
-    payload = marketstack_request("tickerslist", {"search": query, "limit": 12, "offset": 0})
-    rows = payload.get("data", []) if isinstance(payload, dict) else []
-    results = []
-    for row in rows:
-        exchange = row.get("stock_exchange") or {}
-        symbol = row.get("symbol") or row.get("ticker")
-        name = row.get("name") or row.get("company_name") or symbol
-        if symbol:
-            results.append({"symbol": symbol, "name": name, "exchange": exchange.get("acronym") or exchange.get("name") or row.get("exchange_code") or row.get("exchange"), "country": exchange.get("country") or row.get("country")})
+    records = get_sec_tickers()
+    exact = [r for r in records if r["symbol"].casefold() == key]
+    matches = exact + [r for r in records if key in r["name"].casefold() and r not in exact]
+    if not exact:
+        matches += [r for r in records if key in r["symbol"].casefold() and r not in matches]
+    results = [{k: r[k] for k in ("symbol", "name", "exchange", "country", "stooq_symbol")} for r in matches[:15]]
     STOCK_SEARCH_CACHE[key] = (time.time(), results)
     return results
 
 
 def stock_history(symbol):
-    symbol = symbol.strip().upper()[:30]
-    cached = STOCK_CHART_CACHE.get(symbol)
+    """Dzienna historia ze Stooq. To nie są notowania na żywo."""
+    symbol = symbol.strip()[:40]
+    cache_key = symbol.casefold()
+    cached = STOCK_CHART_CACHE.get(cache_key)
     if cached and time.time() - cached[0] < 1800:
         return cached[1]
-    # Free plan generally supplies end-of-day data; do not imply live quotes.
-    payload = marketstack_request("eod", {"symbols": symbol, "sort": "ASC", "limit": 100})
-    rows = payload.get("data", []) if isinstance(payload, dict) else []
+    # SEC ticker -> Stooq US ticker; suffix may not exist for every security.
+    stooq_symbol = symbol.lower()
+    if not stooq_symbol.endswith((".us", ".uk", ".de", ".pl")):
+        stooq_symbol = stooq_symbol.replace(".", "-") + ".us"
+    url = "https://stooq.com/q/d/l/?" + urlencode({"s": stooq_symbol, "i": "d"})
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0 M-AI educational project"})
+    with urlopen(request, timeout=20) as response:
+        raw = response.read().decode("utf-8", errors="replace")
+    lines = raw.strip().splitlines()
     history = []
-    for row in rows:
-        close = row.get("adj_close") if row.get("adj_close") is not None else row.get("close")
-        if close is not None:
-            history.append({"date": (row.get("date") or "")[:10], "close": close, "volume": row.get("volume"), "currency": row.get("price_currency") or ""})
-    result = {"symbol": symbol, "history": history, "source": "Marketstack", "last_updated": rows[-1].get("date") if rows else None, "note": "Dane dzienne (EOD); aktualność zależy od planu i godzin publikacji giełdy."}
-    STOCK_CHART_CACHE[symbol] = (time.time(), result)
+    if len(lines) > 1 and lines[0].lower().startswith("date,"):
+        for line in lines[1:]:
+            parts = line.split(",")
+            if len(parts) >= 5:
+                try:
+                    history.append({"date": parts[0], "close": float(parts[4]), "volume": int(float(parts[5])) if len(parts)>5 and parts[5] else None, "currency": ""})
+                except (ValueError, TypeError):
+                    continue
+    history = history[-180:]
+    result = {"symbol": symbol.upper(), "history": history, "source": "Stooq", "last_updated": history[-1]["date"] if history else None,
+              "note": "Historyczne notowania dzienne ze Stooq. Nie są to dane na żywo; dostępność zależy od symbolu i rynku. Brak wykresu oznacza, że Stooq nie udostępnia tej serii."}
+    STOCK_CHART_CACHE[cache_key] = (time.time(), result)
     return result
-
 
 
 def is_restricted_search(query):
@@ -340,59 +364,49 @@ def is_restricted_search(query):
     ]
     return any(term in q for group in blocked_groups for term in group)
 
+class SearchHTMLParser(__import__("html.parser", fromlist=["HTMLParser"]).HTMLParser):
+    def __init__(self):
+        super().__init__(); self.results=[]; self.current=None; self.capture=None
+    def handle_starttag(self, tag, attrs):
+        attrs=dict(attrs)
+        if tag == "a" and ("result__a" in attrs.get("class", "") or "result-link" in attrs.get("class", "")):
+            self.current={"title":"", "url":attrs.get("href", ""), "snippet":""}; self.capture="title"
+        elif self.current and tag in ("a", "div", "td") and ("result__snippet" in attrs.get("class", "") or "result-snippet" in attrs.get("class", "")):
+            self.capture="snippet"
+    def handle_data(self, data):
+        if self.current and self.capture:
+            self.current[self.capture] += data
+    def handle_endtag(self, tag):
+        if self.current and tag == "a" and self.capture == "title":
+            if self.current["url"].startswith("http"):
+                self.results.append(self.current)
+            self.current=None; self.capture=None
+        elif self.current and self.capture == "snippet" and tag in ("div", "td"):
+            self.capture=None
+
+
 def brave_context(query):
+    """Darmowe wyszukiwanie DDG. To wyniki i fragmenty stron, nie LLM."""
     query = query.strip()[:500]
-    if not BRAVE_API_KEY:
-        raise RuntimeError("Brak klucza BRAVE_API_KEY. Wyszukiwanie i odpowiedzi internetowe wymagają skonfigurowania Brave Search API.")
     key = query.casefold()
     cached = WEB_SEARCH_CACHE.get(key)
     if cached and time.time() - cached[0] < 600:
         return cached[1]
-
-    # Brave Answers tworzy odpowiedź AI na podstawie bieżącego wyszukiwania.
-    answer_url = "https://api.search.brave.com/res/v1/chat/completions"
-    answer_body = json.dumps({
-        "model": "brave",
-        "stream": False,
-        "country": "PL",
-        "language": "pl",
-        "safesearch": "strict",
-        "messages": [{"role": "user", "content": query}]
-    }).encode("utf-8")
-    answer_request = Request(answer_url, data=answer_body, headers={
-        "Accept": "application/json", "Content-Type": "application/json",
-        "X-Subscription-Token": BRAVE_API_KEY, "User-Agent": "M-AI-Educational/1.0"
-    }, method="POST")
-    answer_payload = fetch_json_request(answer_request, timeout=35)
-    choices = answer_payload.get("choices") or []
-    answer = ""
-    if choices:
-        message = choices[0].get("message") or choices[0].get("delta") or {}
-        answer = str(message.get("content") or "")
-
-    # Osobne wyniki wyszukiwania dostarczają klikalne źródła do weryfikacji odpowiedzi.
-    results = []
-    try:
-        search_url = "https://api.search.brave.com/res/v1/web/search?" + urlencode({
-            "q": query, "count": 5, "country": "PL", "search_lang": "pl", "safesearch": "strict"
-        })
-        search_request = Request(search_url, headers={
-            "Accept": "application/json", "X-Subscription-Token": BRAVE_API_KEY,
-            "User-Agent": "M-AI-Educational/1.0"
-        })
-        search_payload = fetch_json_request(search_request, timeout=20)
-        web = search_payload.get("web") or {}
-        for item in (web.get("results") or [])[:5]:
-            results.append({"title": item.get("title") or "Wynik wyszukiwania", "url": item.get("url") or "", "snippet": item.get("description") or ""})
-    except Exception:
-        # Nie blokuj samej odpowiedzi AI, jeżeli osobny endpoint wyników ma inny plan dostępu.
-        results = []
-    result = {
-        "query": query, "answer": answer, "results": results,
-        "source": "Brave Answers + Brave Web Search",
-        "note": "Odpowiedź wygenerowana przez Brave Answers na podstawie wyszukiwania internetowego. Poniżej podano osobne wyniki do weryfikacji. Sprawdzaj daty, autorów i wiarygodność źródeł."
-    }
-    WEB_SEARCH_CACHE[key] = (time.time(), result)
+    url = "https://html.duckduckgo.com/html/?" + urlencode({"q": query})
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; M-AI educational research)"})
+    with urlopen(request, timeout=25) as response:
+        html = response.read().decode("utf-8", errors="replace")
+    parser = SearchHTMLParser(); parser.feed(html)
+    results = parser.results[:7]
+    answer = "Wyniki wyszukiwania internetowego dla: " + query + "\n\n"
+    if results:
+        answer += "Poniżej znajdują się znalezione strony i ich fragmenty. M-AI nie generuje tu odpowiedzi przez płatny model AI — przeczytaj źródła i porównaj informacje.\n\n"
+        answer += "\n\n".join(f"{i+1}. {item['title']}\n{item['snippet'] or 'Otwórz stronę, aby przeczytać treść.'}" for i,item in enumerate(results))
+    else:
+        answer += "Wyszukiwarka nie zwróciła czytelnych wyników. Spróbuj krótszego zapytania lub otwórz wyszukiwarkę bezpośrednio."
+    result = {"query":query,"answer":answer,"results":results,"source":"DuckDuckGo HTML Search",
+              "note":"Bezpłatne wyszukiwanie internetowe. To fragmenty wyników, nie pełna analiza ani odpowiedź wygenerowana przez model językowy. Sprawdzaj daty i wiarygodność stron."}
+    WEB_SEARCH_CACHE[key]=(time.time(),result)
     return result
 
 
@@ -463,17 +477,17 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 <section class="panel" style="padding:20px;margin-top:24px"><div class="eyebrow">STRUKTURA OBRONNA — W UJĘCIU OGÓLNYM</div><h3>Główne obszary działalności</h3><div class="grid" style="margin-top:14px"><article class="item panel"><h4>Siły lądowe</h4><p class="desc">Odpowiadają ogólnie za zadania obronne na obszarze lądowym.</p></article><article class="item panel"><h4>Siły powietrzne</h4><p class="desc">Zajmują się ochroną przestrzeni powietrznej, transportem i wsparciem ratownictwa.</p></article><article class="item panel"><h4>Siły morskie</h4><p class="desc">W państwach nadmorskich wspierają bezpieczeństwo morskie i ochronę żeglugi.</p></article><article class="item panel"><h4>Wsparcie i logistyka</h4><p class="desc">Obejmują łączność, szkolenie, opiekę medyczną, transport i utrzymanie infrastruktury.</p></article></div></section>
 <section class="panel" id="markets" style="padding:22px;margin-top:24px">
 <div class="eyebrow">GLOBAL EQUITY MARKETS</div><h3>Giełdy i notowania spółek</h3>
-<p class="desc">Wyszukuj spółki według nazwy lub symbolu, otwieraj wykresy dziennych cen zamknięcia i sprawdzaj rynek notowania. Dane dostarcza Marketstack. Zakres zależy od dostępnych giełd i planu API.</p>
+<p class="desc">Wyszukuj spółki według nazwy lub symbolu, otwieraj wykresy dziennych cen zamknięcia i sprawdzaj rynek notowania. Katalog spółek pochodzi z publicznego pliku SEC (spółki raportujące w USA), a historia cen ze Stooq. To nie obejmuje wszystkich firm i nie są to notowania na żywo.</p>
 <div class="market-search"><input id="stock-query" autocomplete="off" placeholder="Wpisz nazwę firmy lub ticker, np. Apple / AAPL"><button id="stock-search-button" type="button">SZUKAJ</button><div id="stock-suggestions" class="suggestions" hidden></div></div>
-<div id="stock-status" class="muted">Wyszukiwanie giełdowe wymaga klucza Marketstack skonfigurowanego w Render.</div>
+<div id="stock-status" class="muted">Darmowa wyszukiwarka spółek USA — bez klucza API.</div>
 <div id="stock-detail" class="stock-detail panel"><div class="section-head"><div><div class="eyebrow">PROFIL SPÓŁKI</div><h3 id="stock-title">—</h3></div><span class="live" id="stock-symbol">—</span></div><div class="stock-meta" id="stock-meta"></div><div class="chart-wrap"><canvas id="stock-chart" aria-label="Wykres historycznych cen akcji"></canvas></div><div id="stock-chart-note" class="market-disclaimer"></div></div>
-<p class="market-disclaimer">Notowania mogą być opóźnione i nie są ofertą kupna ani sprzedaży. Darmowy plan Marketstack ma limit 100 zapytań miesięcznie i obejmuje dane EOD; automatyczne odświeżanie co sekundę nie jest włączone. Pokrycie globalne nie oznacza wszystkich istniejących firm ani wszystkich klas akcji.</p>
+<p class="market-disclaimer">Notowania mogą być opóźnione i nie są ofertą kupna ani sprzedaży. Źródła: SEC Company Tickers (katalog spółek raportujących w USA) i Stooq (historia dzienna). Brak notowań na żywo; nie wszystkie instrumenty i giełdy są dostępne.</p>
 </section>
-<section class="panel" id="websearch" style="padding:22px;margin-top:24px"><div class="eyebrow">M-AI / WEB INTELLIGENCE</div><h3>Wyszukiwanie informacji w internecie</h3><p class="desc">Wpisz pytanie, a M-AI pobierze kontekst i źródła z wyszukiwarki. Wyniki są fragmentami stron, nie gwarancją prawdziwości — sprawdzaj datę i źródło.</p><form id="web-search-form" class="market-search"><input id="web-query" placeholder="Czego mam poszukać w internecie?" required maxlength="500"><button type="submit">SZUKAJ W SIECI</button></form><div id="web-status" class="muted">Wymaga klucza Brave Search API skonfigurowanego w Render.</div><article id="web-answer" class="web-result" style="display:none;white-space:pre-wrap;line-height:1.7"></article><div id="web-results" class="search-results"></div></section>
+<section class="panel" id="websearch" style="padding:22px;margin-top:24px"><div class="eyebrow">M-AI / WEB INTELLIGENCE</div><h3>Wyszukiwanie informacji w internecie</h3><p class="desc">Wpisz pytanie, a M-AI pobierze kontekst i źródła z wyszukiwarki. Wyniki są fragmentami stron, nie gwarancją prawdziwości — sprawdzaj datę i źródło.</p><form id="web-search-form" class="market-search"><input id="web-query" placeholder="Czego mam poszukać w internecie?" required maxlength="500"><button type="submit">SZUKAJ W SIECI</button></form><div id="web-status" class="muted">Darmowe wyszukiwanie DuckDuckGo; wyniki są fragmentami stron, bez generatywnego modelu AI.</div><article id="web-answer" class="web-result" style="display:none;white-space:pre-wrap;line-height:1.7"></article><div id="web-results" class="search-results"></div></section>
 <section class="panel" id="history" style="padding:22px;margin-top:24px"><div class="section-head"><div><div class="eyebrow">PERSONAL ACTIVITY</div><h3>Historia wyszukiwania</h3></div><button id="history-refresh" type="button">ODŚWIEŻ</button></div><div id="history-list" class="history-list"><span class="muted">Zaloguj się, aby zobaczyć historię.</span></div></section>
 <section class="lower"><article class="panel spending"><div class="eyebrow">PUBLIC INDICATOR</div><h3>Wydatki wojskowe</h3><strong id="spending">—</strong><p>Wyświetlana jest wyłącznie wartość opublikowana w źródle. Jeśli źródło nie podaje liczby, panel pokazuje „Brak danych” — bez szacowania.</p></article>
 <article class="panel assistant" id="assistant"><div class="assistant-title"><div><div class="eyebrow">INTERFEJS KONWERSACYJNY</div><h3>✳ M-AI Assistant</h3></div><span class="live">BETA</span></div>
-<div class="chatlog" id="chatlog"><div class="bubble bot">Witaj w M-AI. Wybierz państwo z listy i zadaj pytanie o dostępne dane publiczne.</div></div><label style="display:flex;align-items:center;gap:8px;font-size:10px;color:#91a2ac;margin:0 0 10px"><input type="checkbox" id="chat-web-toggle" style="width:auto"> Szukaj też w internecie (wymaga klucza Brave)</label><form id="chatform"><input id="question" placeholder="Zapytaj M-AI o dane lub informacje..." required><button>WYŚLIJ ↗</button></form></article></section>
+<div class="chatlog" id="chatlog"><div class="bubble bot">Witaj w M-AI. Wybierz państwo z listy i zadaj pytanie o dostępne dane publiczne.</div></div><label style="display:flex;align-items:center;gap:8px;font-size:10px;color:#91a2ac;margin:0 0 10px"><input type="checkbox" id="chat-web-toggle" style="width:auto"> Szukaj też w internecie (bezpłatne wyniki wyszukiwania)</label><form id="chatform"><input id="question" placeholder="Zapytaj M-AI o dane lub informacje..." required><button>WYŚLIJ ↗</button></form></article></section>
 <footer>M-AI <span>Projekt edukacyjny • dane mogą być niepełne lub opóźnione</span><a href="https://data.worldbank.org/" target="_blank" rel="noopener">WORLD BANK DATA ↗</a></footer>
 </main></div>
 <div id="auth-cover" class="auth-cover"><div class="auth-card"><div class="eyebrow">M-AI / SECURE ACCESS</div><h2>Witaj w M-AI</h2><p>Załóż konto lub zaloguj się, aby korzystać z giełdy, wyszukiwania internetowego i własnej historii.</p><div class="auth-actions"><button id="show-login" type="button">ZALOGUJ SIĘ</button><button id="show-register" type="button" style="background:#263640;color:#eaf1f5">STWÓRZ KONTO</button></div><form id="auth-form"><input id="auth-username" autocomplete="username" minlength="3" maxlength="32" placeholder="Nazwa użytkownika" required><input id="auth-password" type="password" autocomplete="current-password" minlength="10" maxlength="128" placeholder="Hasło (min. 10 znaków)" required><input id="auth-confirm" class="auth-hidden" type="password" autocomplete="new-password" minlength="10" maxlength="128" placeholder="Powtórz hasło"><button id="auth-submit" type="submit" style="width:100%;margin-top:8px">ZALOGUJ SIĘ</button></form><div id="auth-error" class="auth-error"></div><p class="market-disclaimer">Hasła są przechowywane jako skróty PBKDF2, nie jako zwykły tekst. Nie używaj hasła z innych ważnych kont.</p></div></div>
@@ -533,8 +547,8 @@ loadCountries().then(loadCountry);
 let stockTimer=null, activeStock=null;
 $('stock-query').addEventListener('input',()=>{clearTimeout(stockTimer);const q=$('stock-query').value.trim();if(q.length<2){$('stock-suggestions').hidden=true;return;}stockTimer=setTimeout(()=>searchStocks(q,false),550);});
 $('stock-search-button').addEventListener('click',()=>searchStocks($('stock-query').value,true));
-async function searchStocks(q,openFirst){if(q.trim().length<2)return;$('stock-status').textContent='Wyszukiwanie spółek…';try{const r=await fetch('/api/stocks/search?q='+encodeURIComponent(q));const d=await r.json();if(!r.ok)throw Error(d.error||'Błąd wyszukiwania');const box=$('stock-suggestions');box.innerHTML='';(d.results||[]).forEach(item=>{const el=document.createElement('div');el.className='suggestion';const name=document.createElement('b');name.textContent=item.name+' ('+item.symbol+')';const meta=document.createElement('small');meta.textContent=[item.exchange,item.country].filter(Boolean).join(' · ');el.append(name,meta);el.addEventListener('click',()=>openStock(item));box.appendChild(el);});box.hidden=!(d.results||[]).length;$('stock-status').textContent=d.results?.length?'Znaleziono '+d.results.length+' wyników. Wybierz firmę.':'Nie znaleziono spółek w katalogu dostawcy.';if(openFirst&&d.results?.length)openStock(d.results[0]);}catch(e){$('stock-status').textContent=e.message;}}
-async function openStock(item){activeStock=item;$('stock-suggestions').hidden=true;$('stock-detail').style.display='block';$('stock-title').textContent=item.name;$('stock-symbol').textContent=item.symbol;$('stock-meta').textContent=[item.exchange,item.country].filter(Boolean).join(' · ')||'Szczegóły spółki zależą od danych dostawcy';$('stock-chart-note').textContent='Pobieranie historii…';try{const r=await fetch('/api/stocks/history?symbol='+encodeURIComponent(item.symbol));const d=await r.json();if(!r.ok)throw Error(d.error||'Brak historii');drawStockChart(d.history||[]);$('stock-chart-note').textContent=(d.note||'')+' Źródło: '+(d.source||'Marketstack')+'. Ostatni dostępny dzień: '+(d.last_updated||'brak danych')+'.';}catch(e){$('stock-chart-note').textContent=e.message;drawStockChart([]);}}
+async function searchStocks(q,openFirst){if(q.trim().length<2)return;$('stock-status').textContent='Wyszukiwanie w publicznym katalogu SEC…';try{const r=await fetch('/api/stocks/search?q='+encodeURIComponent(q));const d=await r.json();if(!r.ok)throw Error(d.error||'Błąd wyszukiwania');const box=$('stock-suggestions');box.innerHTML='';(d.results||[]).forEach(item=>{const el=document.createElement('div');el.className='suggestion';const name=document.createElement('b');name.textContent=item.name+' ('+item.symbol+')';const meta=document.createElement('small');meta.textContent=[item.exchange,item.country].filter(Boolean).join(' · ');el.append(name,meta);el.addEventListener('click',()=>openStock(item));box.appendChild(el);});box.hidden=!(d.results||[]).length;$('stock-status').textContent=d.results?.length?'Znaleziono '+d.results.length+' wyników. Wybierz firmę.':'Nie znaleziono spółki w katalogu SEC (spółki raportujące w USA).';if(openFirst&&d.results?.length)openStock(d.results[0]);}catch(e){$('stock-status').textContent=e.message;}}
+async function openStock(item){activeStock=item;$('stock-suggestions').hidden=true;$('stock-detail').style.display='block';$('stock-title').textContent=item.name;$('stock-symbol').textContent=item.symbol;$('stock-meta').textContent=[item.exchange,item.country].filter(Boolean).join(' · ')||'Szczegóły spółki zależą od danych dostawcy';$('stock-chart-note').textContent='Pobieranie historii…';try{const r=await fetch('/api/stocks/history?symbol='+encodeURIComponent(item.symbol));const d=await r.json();if(!r.ok)throw Error(d.error||'Brak historii');drawStockChart(d.history||[]);$('stock-chart-note').textContent=(d.note||'')+' Źródło: '+(d.source||'Stooq')+'. Ostatni dostępny dzień: '+(d.last_updated||'brak danych')+'.';}catch(e){$('stock-chart-note').textContent=e.message;drawStockChart([]);}}
 function drawStockChart(points){const canvas=$('stock-chart');const rect=canvas.getBoundingClientRect();const ratio=window.devicePixelRatio||1;canvas.width=Math.max(300,rect.width*ratio);canvas.height=Math.max(180,rect.height*ratio);const ctx=canvas.getContext('2d');ctx.scale(ratio,ratio);const w=canvas.width/ratio,h=canvas.height/ratio;ctx.clearRect(0,0,w,h);ctx.font='11px Manrope';ctx.fillStyle='#91a2ac';if(!points.length){ctx.fillText('Brak historii do narysowania',12,25);return;}const values=points.map(p=>Number(p.close)).filter(Number.isFinite);if(!values.length){ctx.fillText('Brak poprawnych wartości',12,25);return;}const min=Math.min(...values),max=Math.max(...values),pad=34;for(let i=0;i<4;i++){const y=pad+(h-2*pad)*i/3;ctx.strokeStyle='#263640';ctx.beginPath();ctx.moveTo(pad,y);ctx.lineTo(w-12,y);ctx.stroke();}const range=max-min||1;ctx.beginPath();values.forEach((v,i)=>{const x=pad+(w-pad-16)*(i/Math.max(1,values.length-1));const y=h-pad-(v-min)/range*(h-2*pad);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.strokeStyle='#69e0bd';ctx.lineWidth=2;ctx.stroke();ctx.fillStyle='#eaf1f5';ctx.fillText('Najwyżej: '+max.toFixed(2),pad,16);ctx.fillStyle='#91a2ac';ctx.fillText('Najniżej: '+min.toFixed(2),pad,h-8);}
 window.addEventListener('resize',()=>{if(activeStock)openStock(activeStock);});
 
@@ -607,7 +621,7 @@ class MilitaryAIHandler(BaseHTTPRequestHandler):
             try:
                 results = stock_search(query)
                 save_history(user, "Giełda", query)
-                json_response(self, {"results": results, "source": "Marketstack"})
+                json_response(self, {"results": results, "source": "SEC Company Tickers"})
             except Exception as exc:
                 json_response(self, {"error": str(exc)}, 503)
             return
@@ -728,7 +742,7 @@ class MilitaryAIHandler(BaseHTTPRequestHandler):
                 return
             try:
                 result = brave_context(question_original)
-                answer = result.get("answer") or "Brave Answers nie zwrócił odpowiedzi."
+                answer = result.get("answer") or "Wyszukiwarka nie zwróciła podsumowania."
                 if result["results"]:
                     answer += "\n\nŹRÓDŁA DO SPRAWDZENIA\n" + "\n".join(
                         f"{i+1}. {item['title']} — {item['url']}" for i, item in enumerate(result["results"][:5])

@@ -1,30 +1,25 @@
-# M-AI — Military-AI
+# M-AI — Military-AI (wersja bezpłatna)
 
-Edukacyjny panel danych państw, gospodarki, giełd i wyszukiwania internetowego.
+Edukacyjny panel łączący publiczne dane wojskowe, gospodarcze, giełdowe i wyszukiwanie internetowe. Aplikacja używa standardowej biblioteki Pythona; nie wymaga płatnych kluczy API.
 
-## Konfiguracja wymaganych kluczy w Render
-W Render → usługa M-AI → Environment dodaj:
-- `MARKETSTACK_API_KEY` — klucz Marketstack do katalogu spółek i dziennych notowań.
-- `BRAVE_API_KEY` — klucz Brave Search API do wyszukiwania internetowego i wyników z kontekstem.
+## Źródła i ograniczenia
+- **Państwa, gospodarka i zagregowane wskaźniki obronne:** World Bank Open Data API. Rok obserwacji jest podawany przy wskaźnikach.
+- **Katalog spółek:** publiczny plik SEC Company Tickers Exchange — obejmuje spółki raportujące w USA, nie wszystkie firmy świata.
+- **Wykresy:** Stooq — historyczne notowania dzienne, nie notowania na żywo. Nie każdy ticker będzie dostępny.
+- **Internet:** DuckDuckGo HTML Search. Aplikacja pokazuje wyniki i fragmenty stron; nie korzysta z płatnego LLM i nie należy przedstawiać jej jako generatywnego AI.
 
-Kluczy nie umieszczaj w GitHubie ani w kodzie. Dodaje się je wyłącznie jako zmienne środowiskowe w Render.
-
-## Zakres danych giełdowych
-Dane zależą od giełd objętych planem Marketstack i limitu zapytań. Plan darmowy ma limit 100 zapytań miesięcznie i dane EOD (dzienne), więc nie oznacza notowań na żywo ani wszystkich firm świata. Aplikacja nie generuje brakujących kursów.
-
-## Wyszukiwanie internetowe
-Brave Answers generuje odpowiedzi AI na podstawie wyszukiwania internetowego, a Brave Web Search dostarcza osobne linki do źródeł. Jedno zapytanie może wykonać dwa wywołania API i zużywać limit/środki planu. Weryfikuj źródła i daty.
+## Część militarna
+Zachowano profil państw, wydatki obronne, udział wydatków w PKB, personel wojskowy i ogólne obszary działalności sił zbrojnych. Dane są zagregowane i publiczne. Nie dopisujemy niepotwierdzonych liczb wyposażenia ani nie przedstawiamy szacunków jako faktów. Jeśli w przyszłości dodawane będą ogólne przybliżone liczebności sprzętu, każda pozycja musi mieć źródło, rok, zakres i oznaczenie niepewności.
 
 ## Konta i historia
-Konta są przechowywane w SQLite. Hasła są haszowane PBKDF2-HMAC-SHA256 z losową solą. Nie przechowujemy haseł w postaci jawnej. Historia jest przypisana do konta.
+Rejestracja i logowanie używają PBKDF2-HMAC-SHA256 z losową solą. Historia jest przypisana do konta. Baza działa w SQLite (`mai.sqlite3`).
 
-**Ważne dla Render:** system plików darmowej usługi może być nietrwały. Aby zachować konta i historię po ponownym wdrożeniu/restartach, ustaw `MAI_DB_PATH` na ścieżkę podpiętego trwałego dysku lub przenieś bazę do zarządzanej bazy danych. Na darmowym Render lokalne pliki są usuwane przy redeployu, restarcie i usypianiu usługi. Bez trwałej bazy konta i historia mogą więc zniknąć; darmowe usługi webowe Render nie obsługują persistent disks. Przed publicznym użyciem trzeba podłączyć trwałą bazę danych (np. Postgres) i dostosować konfigurację aplikacji.
+**Ważne:** bezpłatny hosting Render ma nietrwały system plików. Na darmowym planie konta i historia mogą zniknąć po restarcie lub wdrożeniu. Nie istnieje ustawienie kodu, które zagwarantuje trwałość danych na nietrwałym dysku. Trwałość wymaga zewnętrznej bazy z darmowym limitem lub hostingu z trwałym dyskiem; dostępność darmowych planów może się zmieniać.
 
-## Uruchomienie lokalne
-`python app.py`
+## Wdrożenie
+1. Wgraj `app.py`, `render.yaml`, `requirements.txt` i `README.md` do repozytorium GitHub, zastępując stare pliki.
+2. Render automatycznie wykona ponowne wdrożenie.
+3. Nie dodawaj `MARKETSTACK_API_KEY` ani `BRAVE_API_KEY` — ta wersja ich nie używa.
 
-Aplikacja używa standardowej biblioteki Pythona.
-
-
-## Ograniczenia bezpieczeństwa wyszukiwania
-Wyszukiwarka blokuje prośby o instrukcje, zdobywanie lub używanie broni oraz praktyczne treści ułatwiające przemoc.
+## Lokalnie
+`python app.py` i otwórz `http://127.0.0.1:8000`.
