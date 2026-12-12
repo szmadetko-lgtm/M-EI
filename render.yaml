@@ -3,7 +3,5 @@ services:
     name: military-intelligence-ai
     runtime: python
     plan: free
-    region: frankfurt
-    buildCommand: ""
+    buildCommand: "pip install -r requirements.txt"
     startCommand: "python app.py"
-    healthCheckPath: /
