@@ -8,6 +8,8 @@ from urllib.request import urlopen, Request
 from urllib.error import URLError, HTTPError
 import json
 import os
+import csv
+import io
 import time
 import sqlite3
 import hashlib
@@ -87,8 +89,11 @@ COUNTRY_DATA_CACHE = {}
 
 
 def fetch_json(url, timeout=12):
-    request = urlopen(url, timeout=timeout)
-    with request as response:
+    request = Request(url, headers={
+        "User-Agent": "M-AI educational public-data app/1.0",
+        "Accept": "application/json,text/plain,*/*",
+    })
+    with urlopen(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -127,20 +132,70 @@ def get_countries():
 
 
 def latest_value(country_code, indicator):
-    url = (
-        f"https://api.worldbank.org/v2/country/{country_code}/indicator/{indicator}?"
-        + urlencode({"format": "json", "per_page": 1000})
-    )
-    try:
-        payload = fetch_json(url, timeout=15)
-        rows = payload[1] if isinstance(payload, list) and len(payload) > 1 and payload[1] else []
-        available = [row for row in rows if row.get("value") is not None]
-        if available:
-            row = max(available, key=lambda item: int(item.get("date") or 0))
-            return {"value": row["value"], "year": row.get("date", "")}
-    except (URLError, HTTPError, TimeoutError, ValueError, TypeError, OSError):
-        pass
+    """Zwraca najnowszą niepustą obserwację z API World Bank."""
+    base = f"https://api.worldbank.org/v2/country/{country_code}/indicator/{indicator}?"
+    attempts = [
+        base + urlencode({"format": "json", "mrnev": 1, "per_page": 5}),
+        base + urlencode({"format": "json", "per_page": 1000}),
+    ]
+    for url in attempts:
+        try:
+            payload = fetch_json(url, timeout=12)
+            rows = payload[1] if isinstance(payload, list) and len(payload) > 1 and payload[1] else []
+            available = [row for row in rows if row.get("value") is not None]
+            if available:
+                row = max(available, key=lambda item: int(item.get("date") or 0))
+                return {"value": row["value"], "year": row.get("date", ""), "source": "World Bank"}
+        except (URLError, HTTPError, TimeoutError, ValueError, TypeError, OSError):
+            continue
     return None
+
+
+def owid_latest(slug, iso3, metric_hint):
+    """Pobiera ostatnią obserwację z otwartego CSV Our World in Data."""
+    cached = OWID_DATA_CACHE.get(slug)
+    if cached and time.time() - cached[0] < 12 * 3600:
+        return cached[1].get(iso3)
+
+    url = f"https://ourworldindata.org/grapher/{slug}.csv?v=1&csvType=full&useColumnShortNames=false"
+    request = Request(url, headers={
+        "User-Agent": "M-AI educational public-data app/1.0",
+        "Accept": "text/csv,text/plain,*/*",
+    })
+    with urlopen(request, timeout=20) as response:
+        content = response.read().decode("utf-8-sig", errors="replace")
+
+    reader = csv.DictReader(io.StringIO(content))
+    fields = reader.fieldnames or []
+    code_field = next((f for f in fields if f.casefold() == "code"), None)
+    year_field = next((f for f in fields if f.casefold() == "year"), None)
+    if not code_field or not year_field:
+        raise ValueError(f"Nieoczekiwany format danych OWID: {slug}")
+
+    hints = [h.casefold() for h in metric_hint]
+    value_field = next((f for f in fields if all(h in f.casefold() for h in hints)), None)
+    if not value_field:
+        candidates = [f for f in fields if f not in ("Entity", code_field, year_field)]
+        value_field = candidates[0] if len(candidates) == 1 else None
+    if not value_field:
+        raise ValueError(f"Nie znaleziono kolumny wartości w danych OWID: {slug}")
+
+    latest = {}
+    for row in reader:
+        code = (row.get(code_field) or "").upper()
+        if not code:
+            continue
+        try:
+            year = int(float(row.get(year_field) or ""))
+            value = float(row.get(value_field) or "")
+        except (ValueError, TypeError):
+            continue
+        old = latest.get(code)
+        if old is None or year > int(old["year"]):
+            latest[code] = {"value": value, "year": str(year), "source": "Our World in Data"}
+    OWID_DATA_CACHE[slug] = (time.time(), latest)
+    return latest.get(iso3)
+
 
 
 def country_data(code):
@@ -159,9 +214,45 @@ def country_data(code):
         pairs = list(pool.map(lambda pair: (pair[0], latest_value(code, pair[1])), INDICATORS.items()))
     raw = dict(pairs)
 
+    # Wydatki: World Bank/SIPRI, a gdy API WB nie odpowie — otwarty eksport OWID/SIPRI.
+    spending_source = "World Bank / SIPRI"
+    if not raw.get("military_expenditure") and country.get("iso3"):
+        try:
+            fallback = owid_latest("military-spending-sipri", country["iso3"], ("military expenditure", "current us"))
+            if fallback:
+                raw["military_expenditure"] = fallback
+                spending_source = "Our World in Data / SIPRI"
+        except Exception:
+            pass
+
+    # Udział wydatków w PKB: niezależna seria SIPRI/OWID jako awaryjne źródło.
+    defense_share_source = "World Bank / SIPRI"
+    if not raw.get("defense_share") and country.get("iso3"):
+        try:
+            fallback = owid_latest("military-spending-as-a-share-of-gdp-sipri", country["iso3"], ("gdp",))
+            if fallback:
+                raw["defense_share"] = fallback
+                defense_share_source = "Our World in Data / SIPRI"
+        except Exception:
+            pass
+
+    # Porównujemy dwie jawnie opisane serie personelu. Wybieramy nowszy rok,
+    # ale w odpowiedzi zapisujemy, z którego zbioru pochodzi liczba.
+    personnel_source = "World Bank / IISS"
+    if country.get("iso3"):
+        try:
+            fallback = owid_latest("military-personnel", country["iso3"], ("military personnel",))
+            current = raw.get("personnel")
+            if fallback and (not current or int(fallback["year"]) > int(current["year"])):
+                raw["personnel"] = fallback
+                personnel_source = "Our World in Data / Correlates of War"
+        except Exception:
+            pass
+
     population = raw["population"]["value"] if raw.get("population") else None
     personnel = raw["personnel"]["value"] if raw.get("personnel") else None
-    personnel_per_1000 = personnel / population * 1000 if personnel is not None and population else None
+    same_year = bool(raw.get("population") and raw.get("personnel") and raw["population"].get("year") == raw["personnel"].get("year"))
+    personnel_per_1000 = personnel / population * 1000 if personnel is not None and population and same_year else None
     exports = raw["exports"]["value"] if raw.get("exports") else None
     imports = raw["imports"]["value"] if raw.get("imports") else None
     trade_balance = exports - imports if exports is not None and imports is not None else None
@@ -180,6 +271,9 @@ def country_data(code):
         "defense_share": raw.get("defense_share"),
         "military_expenditure": raw.get("military_expenditure"),
         "personnel": raw.get("personnel"),
+        "personnel_source": personnel_source,
+        "military_expenditure_source": spending_source,
+        "defense_share_source": defense_share_source,
         "land_area": raw.get("land_area"),
         "personnel_per_1000": personnel_per_1000,
         "reported_spending": raw.get("military_expenditure")["value"] if raw.get("military_expenditure") else None,
@@ -200,6 +294,7 @@ SEC_TICKERS_CACHE_AT = 0
 STOCK_SEARCH_CACHE = {}
 STOCK_CHART_CACHE = {}
 WEB_SEARCH_CACHE = {}
+OWID_DATA_CACHE = {}
 
 
 def db_connect():
@@ -350,7 +445,7 @@ def stock_history(symbol):
                 parts = line.split(",")
                 if len(parts) >= 5:
                     try:
-                        history.append({"date": parts[0], "close": float(parts[4]), "volume": int(float(parts[5])) if len(parts)>5 and parts[5] else None, "currency": ""})
+                        history.append({"date": parts[0], "close": float(parts[4]), "volume": int(float(parts[5])) if len(parts)>5 and parts[5] else None, "currency": "USD"})
                     except (ValueError, TypeError):
                         continue
         if history:
@@ -442,10 +537,13 @@ def _normalise_search_url(url):
 
 
 def _bing_rss_results(query):
-    """Awaryjny odczyt publicznego kanału RSS wyszukiwarki Bing."""
+    """Awaryjny odczyt publicznego kanału RSS Bing."""
     url = "https://www.bing.com/search?" + urlencode({"q": query, "format": "rss"})
-    request = Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; MAIResearch/1.0)", "Accept": "application/rss+xml, application/xml, text/xml"})
-    with urlopen(request, timeout=18) as response:
+    request = Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (compatible; MAIResearch/1.0)",
+        "Accept": "application/rss+xml, application/xml, text/xml",
+    })
+    with urlopen(request, timeout=7) as response:
         raw = response.read()
     root = ET.fromstring(raw)
     results = []
@@ -459,8 +557,24 @@ def _bing_rss_results(query):
     return results
 
 
+def _ddg_results(query, host, path):
+    url = f"https://{host}{path}?" + urlencode({"q": query})
+    request = Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml",
+    })
+    with urlopen(request, timeout=7) as response:
+        html = response.read().decode("utf-8", errors="replace")
+    parser = SearchHTMLParser()
+    parser.feed(html)
+    results = parser.results[:7]
+    for item in results:
+        item["url"] = _normalise_search_url(item.get("url"))
+    return [item for item in results if item.get("url", "").startswith("http")]
+
+
 def brave_context(query):
-    """Bezpłatne wyszukiwanie stron: DuckDuckGo, z awaryjnym Bing RSS."""
+    """Szybkie, bezpłatne wyszukiwanie przez równoległe źródła publiczne."""
     query = query.strip()[:500]
     key = query.casefold()
     cached = WEB_SEARCH_CACHE.get(key)
@@ -469,41 +583,60 @@ def brave_context(query):
 
     errors = []
     results = []
-    # DuckDuckGo ma dwa publiczne widoki HTML; próbujemy obu.
-    for host, path in (("html.duckduckgo.com", "/html/"), ("lite.duckduckgo.com", "/lite/")):
-        try:
-            url = f"https://{host}{path}?" + urlencode({"q": query})
-            request = Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36", "Accept": "text/html,application/xhtml+xml"})
-            with urlopen(request, timeout=18) as response:
-                html = response.read().decode("utf-8", errors="replace")
-            parser = SearchHTMLParser()
-            parser.feed(html)
-            results = parser.results[:7]
-            for item in results:
-                item["url"] = _normalise_search_url(item.get("url"))
-            results = [item for item in results if item.get("url", "").startswith("http")]
-            if results:
-                break
-            errors.append(host + ": brak czytelnych wyników")
-        except Exception as exc:
-            errors.append(host + ": " + str(exc)[:160])
+    jobs = [
+        ("DuckDuckGo HTML", lambda: _ddg_results(query, "html.duckduckgo.com", "/html/")),
+        ("DuckDuckGo Lite", lambda: _ddg_results(query, "lite.duckduckgo.com", "/lite/")),
+        ("Bing RSS", lambda: _bing_rss_results(query)),
+    ]
+    executor = ThreadPoolExecutor(max_workers=3)
+    futures = {executor.submit(fn): name for name, fn in jobs}
+    try:
+        from concurrent.futures import as_completed
+        for future in as_completed(futures, timeout=8):
+            name = futures[future]
+            try:
+                candidate = future.result()
+                if candidate:
+                    results = candidate[:7]
+                    break
+                errors.append(name + ": brak wyników")
+            except Exception as exc:
+                errors.append(name + ": " + str(exc)[:120])
+    except TimeoutError:
+        errors.append("Przekroczono limit czasu wyszukiwania (8 s).")
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
-    if not results:
-        try:
-            results = _bing_rss_results(query)
-        except Exception as exc:
-            errors.append("Bing RSS: " + str(exc)[:160])
-
-    answer = "Wyniki wyszukiwania internetowego dla: " + query + "\n\n"
     if results:
-        answer += "Poniżej znajdują się znalezione strony i ich fragmenty. Sprawdź datę publikacji i wiarygodność źródła.\n\n"
-        answer += "\n\n".join(f"{i+1}. {item['title']}\n{item['snippet'] or 'Otwórz stronę, aby przeczytać treść.'}" for i,item in enumerate(results))
+        snippets = []
+        seen = set()
+        for item in results:
+            snippet = re.sub(r"\s+", " ", (item.get("snippet") or "")).strip()
+            if snippet and snippet.casefold() not in seen:
+                snippets.append(snippet)
+                seen.add(snippet.casefold())
+            if len(snippets) >= 3:
+                break
+        if snippets:
+            answer = "Odpowiedź na podstawie znalezionych źródeł: " + " ".join(snippets)
+        else:
+            answer = "Znalazłem pasujące strony, ale wyszukiwarka nie udostępniła ich opisów. Otwórz linki poniżej, aby sprawdzić pełną treść."
+        answer += "\n\nTo krótkie podsumowanie fragmentów wyników, a nie niezależna weryfikacja faktów. Poniżej znajdziesz strony do potwierdzenia informacji."
     else:
-        answer += "Nie udało się pobrać wyników z dostępnych bezpłatnych źródeł.\n" + "\n".join(errors)
-    result = {"query":query,"answer":answer,"results":results,"source":"DuckDuckGo / Bing RSS",
-              "note":"Wyniki pochodzą z bezpłatnych wyszukiwarek. To odnośniki i krótkie fragmenty stron, nie pełna analiza ani odpowiedź wygenerowana przez model AI."}
-    WEB_SEARCH_CACHE[key]=(time.time(),result)
+        answer = "Nie udało się uzyskać odpowiedzi, ponieważ bezpłatne wyszukiwarki nie zwróciły wyników. Spróbuj ponownie za chwilę."
+        if errors:
+            answer += "\n\nSzczegóły: " + " | ".join(errors)
+
+    result = {
+        "query": query,
+        "answer": answer,
+        "results": results,
+        "source": "DuckDuckGo / Bing RSS",
+        "note": "Najpierw wyświetlane jest podsumowanie znalezionych fragmentów, a niżej linki do stron źródłowych. Bezpłatne wyszukiwarki mogą czasem ograniczać zapytania.",
+    }
+    WEB_SEARCH_CACHE[key] = (time.time(), result)
     return result
+
 
 
 def fetch_json_request(request, timeout=12):
@@ -545,7 +678,7 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 .auth-cover{position:fixed;inset:0;z-index:1000;background:rgba(3,8,12,.96);display:flex;align-items:center;justify-content:center;padding:18px}
 .auth-card{width:min(440px,100%);background:#101922;border:1px solid #35504f;border-radius:14px;padding:26px;box-shadow:0 20px 70px #0009}
 .auth-card h2{margin:8px 0 6px}.auth-card p{color:#91a2ac;font-size:12px;line-height:1.6}.auth-card input{width:100%;margin:7px 0}.auth-actions{display:flex;gap:8px;margin:12px 0}.auth-actions button{flex:1}.auth-error{color:#ff9b9b;font-size:11px;min-height:18px}.auth-hidden{display:none!important}
-.market-layout{display:grid;grid-template-columns:1fr;gap:14px}.market-search{display:flex;gap:8px;margin:16px 0;position:relative}.market-search input{flex:1;min-width:0}.suggestions{position:absolute;top:44px;left:0;right:0;background:#0b141a;border:1px solid #35504f;border-radius:8px;z-index:10;max-height:250px;overflow:auto}.suggestion{padding:10px 12px;border-bottom:1px solid #22313c;cursor:pointer;font-size:12px}.suggestion:hover{background:#19302e}.suggestion small{display:block;color:#81919c;margin-top:3px}.stock-detail{display:none;padding:18px;margin-top:14px}.stock-meta{display:flex;gap:16px;flex-wrap:wrap;color:#91a2ac;font-size:11px;margin:10px 0}.chart-wrap{height:300px;position:relative;margin-top:16px}.chart-wrap canvas{width:100%;height:100%}.search-results{display:grid;gap:10px;margin-top:15px}.web-result{padding:13px;border:1px solid var(--line);border-radius:8px;background:#0c151c}.web-result a{color:var(--mint);font-size:13px;font-weight:700}.web-result p{font-size:11px;line-height:1.6;color:#9aabb5;margin:7px 0}.history-list{display:grid;gap:8px;margin-top:12px}.history-row{display:flex;justify-content:space-between;gap:12px;padding:10px;border-bottom:1px solid var(--line);font-size:11px}.history-row small{color:#81919c}.market-disclaimer{font-size:10px;color:#91a2ac;line-height:1.6;margin-top:12px}
+.market-layout{display:grid;grid-template-columns:1fr;gap:14px}.market-search{display:flex;gap:8px;margin:16px 0;position:relative}.market-search input{flex:1;min-width:0}.suggestions{position:absolute;top:44px;left:0;right:0;background:#0b141a;border:1px solid #35504f;border-radius:8px;z-index:10;max-height:250px;overflow:auto}.suggestion{padding:10px 12px;border-bottom:1px solid #22313c;cursor:pointer;font-size:12px}.suggestion:hover{background:#19302e}.suggestion small{display:block;color:#81919c;margin-top:3px}.stock-detail{display:none;padding:18px;margin-top:14px}.stock-meta{display:flex;gap:16px;flex-wrap:wrap;color:#91a2ac;font-size:11px;margin:10px 0}.chart-wrap{height:320px;position:relative;margin-top:16px}.chart-wrap canvas{width:100%;height:100%;display:block}.chart-tooltip{position:absolute;z-index:4;pointer-events:none;background:#071018;border:1px solid #69e0bd;border-radius:7px;padding:8px 10px;color:#eaf1f5;font:11px 'DM Mono';line-height:1.55;white-space:nowrap;box-shadow:0 6px 24px #0008}.search-results{display:grid;gap:10px;margin-top:15px}.web-result{padding:13px;border:1px solid var(--line);border-radius:8px;background:#0c151c}.web-result a{color:var(--mint);font-size:13px;font-weight:700}.web-result p{font-size:11px;line-height:1.6;color:#9aabb5;margin:7px 0}.history-list{display:grid;gap:8px;margin-top:12px}.history-row{display:flex;justify-content:space-between;gap:12px;padding:10px;border-bottom:1px solid var(--line);font-size:11px}.history-row small{color:#81919c}.market-disclaimer{font-size:10px;color:#91a2ac;line-height:1.6;margin-top:12px}
 
 @media(max-width:900px){.shell{grid-template-columns:1fr}.sidebar{display:none}.stats{grid-template-columns:repeat(2,1fr)}.economy-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.lower{grid-template-columns:1fr}}
 @media(max-width:600px){main{padding:20px 4%}.hero{padding:22px}.hero h2{font-size:27px}.hero-mark{font-size:28px}.selector{align-items:flex-start;flex-direction:column;gap:12px}.selector select{width:100%}.grid,.economy-grid{grid-template-columns:1fr}footer{flex-wrap:wrap;gap:8px}footer span{margin:0}}
@@ -567,19 +700,19 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 <article class="stat panel"><span class="stat-icon">▣</span><small>WYDATKI WOJSKOWE (USD)</small><strong id="military-spending">—</strong><span class="muted" id="military-spending-year">Ładowanie</span></article>
 <article class="stat panel"><span class="stat-icon">♙</span><small>PERSONEL / 1000 MIESZKAŃCÓW</small><strong id="personnel-ratio">—</strong><span class="muted">Wskaźnik orientacyjny</span></article>
 <article class="stat panel"><span class="stat-icon">⌖</span><small>STOLICA</small><strong id="capital">—</strong><span class="muted">Dane World Bank</span></article>
-<article class="stat panel"><span class="stat-icon">▦</span><small>POWIERZCHNIA (KM²)</small><strong id="land-area">—</strong><span class="muted" id="land-area-year">Ładowanie</span></article></div></section>
+<article class="stat panel"><span class="stat-icon">▦</span><small>POWIERZCHNIA (KM²)</small><strong id="land-area">—</strong><span class="muted" id="land-area-year">Ładowanie</span></article></div><p class="source-line">Dane obronne: <a href="https://www.sipri.org/databases/milex" target="_blank" rel="noopener">SIPRI — wydatki wojskowe</a> · <a href="https://ourworldindata.org/grapher/military-personnel" target="_blank" rel="noopener">Our World in Data — personel</a> · <a href="https://datahelpdesk.worldbank.org/knowledgebase/articles/889392" target="_blank" rel="noopener">World Bank API</a>. Brak danych nie jest zamieniany na zero.</p></section>
 <section class="panel" style="padding:22px;margin-top:24px" id="economy"><div class="eyebrow">ECONOMIC INTELLIGENCE / WORLD BANK</div><h3>Rozbudowany profil gospodarki</h3><p class="desc">Poniższe wartości są pobierane z publicznych szeregów danych Banku Światowego. Każda liczba ma własny rok obserwacji. Różne wskaźniki mogą pochodzić z różnych lat — nie należy traktować ich jako jednego pomiaru w tym samym czasie.</p><div class="economy-grid" id="economy-grid"><div class="economy-card panel"><small>STATUS DANYCH</small><strong>Wczytywanie…</strong><span class="muted">Łączenie z World Bank API</span></div></div><div class="source-line">Źródło: <a href="https://data.worldbank.org/" target="_blank" rel="noopener">World Bank Open Data</a> · <a href="https://datahelpdesk.worldbank.org/knowledgebase/articles/889392" target="_blank" rel="noopener">dokumentacja API</a>. Brak wartości oznacza brak dostępnej obserwacji, a nie zero.</div></section>
-<section class="panel" style="padding:20px;margin-top:24px"><div class="eyebrow">PROFIL PAŃSTWA</div><h3>Informacje ogólne</h3><div class="details" style="margin-top:14px"><div><small>REGION</small><b id="region">—</b></div><div><small>GRUPA DOCHODOWA</small><b id="income-level">—</b></div></div><p class="desc">Raport obejmuje ludność, gospodarkę, wydatki wojskowe, personel wojskowy, powierzchnię i podstawowe informacje o państwie. Wartości pochodzą z publicznych baz danych; rok obserwacji jest wyświetlany przy każdym wskaźniku. Seria personelu wojskowego w World Bank kończy się na 2020 r., więc nie jest aktualnym stanem liczebności.</p><p class="disclaimer">Dane mogą być niepełne lub opóźnione. Wydatki wojskowe i liczebność personelu są wskaźnikami ogólnymi, a nie opisem gotowości lub rozmieszczenia sił.</p></section>
+<section class="panel" style="padding:20px;margin-top:24px"><div class="eyebrow">PROFIL PAŃSTWA</div><h3>Informacje ogólne</h3><div class="details" style="margin-top:14px"><div><small>REGION</small><b id="region">—</b></div><div><small>GRUPA DOCHODOWA</small><b id="income-level">—</b></div></div><p class="desc">Raport obejmuje ludność, gospodarkę, wydatki wojskowe, personel wojskowy, powierzchnię i podstawowe informacje o państwie. Wartości pochodzą z publicznych baz danych; rok obserwacji jest wyświetlany przy każdym wskaźniku. Seria IISS/World Bank kończy się na 2020 r.; aplikacja porównuje ją z odrębną serią Correlates of War, której dane sięgają 2022 r., i pokazuje nowszą obserwację, jeśli jest dostępna. Definicje zbiorów są różne, dlatego źródło i rok są wyświetlane przy liczbie. Wskaźnik personelu na 1000 mieszkańców jest liczony tylko wtedy, gdy oba pomiary pochodzą z tego samego roku.</p><p class="disclaimer">Dane mogą być niepełne lub opóźnione. Wydatki wojskowe i liczebność personelu są wskaźnikami ogólnymi, a nie opisem gotowości lub rozmieszczenia sił.</p></section>
 <section class="panel" style="padding:20px;margin-top:24px"><div class="eyebrow">STRUKTURA OBRONNA — W UJĘCIU OGÓLNYM</div><h3>Główne obszary działalności</h3><div class="grid" style="margin-top:14px"><article class="item panel"><h4>Siły lądowe</h4><p class="desc">Odpowiadają ogólnie za zadania obronne na obszarze lądowym.</p></article><article class="item panel"><h4>Siły powietrzne</h4><p class="desc">Zajmują się ochroną przestrzeni powietrznej, transportem i wsparciem ratownictwa.</p></article><article class="item panel"><h4>Siły morskie</h4><p class="desc">W państwach nadmorskich wspierają bezpieczeństwo morskie i ochronę żeglugi.</p></article><article class="item panel"><h4>Wsparcie i logistyka</h4><p class="desc">Obejmują łączność, szkolenie, opiekę medyczną, transport i utrzymanie infrastruktury.</p></article></div></section>
 <section class="panel" id="markets" style="padding:22px;margin-top:24px">
 <div class="eyebrow">GLOBAL EQUITY MARKETS</div><h3>Giełdy i notowania spółek</h3>
 <p class="desc">Wyszukuj spółki według nazwy lub symbolu, otwieraj wykresy dziennych cen zamknięcia i sprawdzaj rynek notowania. Katalog spółek pochodzi z publicznego pliku SEC (spółki raportujące w USA), a historię cen aplikacja próbuje pobrać ze Stooq, a następnie z Yahoo Finance. To nie obejmuje wszystkich firm i nie są to notowania na żywo.</p>
 <div class="market-search"><input id="stock-query" autocomplete="off" placeholder="Wpisz nazwę firmy lub ticker, np. Apple / AAPL"><button id="stock-search-button" type="button">SZUKAJ</button><div id="stock-suggestions" class="suggestions" hidden></div></div>
 <div id="stock-status" class="muted">Darmowa wyszukiwarka spółek USA — bez klucza API.</div>
-<div id="stock-detail" class="stock-detail panel"><div class="section-head"><div><div class="eyebrow">PROFIL SPÓŁKI</div><h3 id="stock-title">—</h3></div><span class="live" id="stock-symbol">—</span></div><div class="stock-meta" id="stock-meta"></div><div class="chart-wrap"><canvas id="stock-chart" aria-label="Wykres historycznych cen akcji"></canvas></div><div id="stock-chart-note" class="market-disclaimer"></div></div>
+<div id="stock-detail" class="stock-detail panel"><div class="section-head"><div><div class="eyebrow">PROFIL SPÓŁKI</div><h3 id="stock-title">—</h3></div><span class="live" id="stock-symbol">—</span></div><div class="stock-meta" id="stock-meta"></div><div class="chart-wrap"><canvas id="stock-chart" aria-label="Wykres historycznych cen akcji"></canvas><div id="stock-tooltip" class="chart-tooltip" hidden></div></div><div id="stock-chart-note" class="market-disclaimer"></div></div>
 <p class="market-disclaimer">Notowania mogą być opóźnione i nie są ofertą kupna ani sprzedaży. Źródła: SEC Company Tickers (katalog spółek raportujących w USA), Stooq i awaryjnie Yahoo Finance (historia dzienna). Brak gwarancji notowań na żywo; nie wszystkie symbole i giełdy są dostępne.</p>
 </section>
-<section class="panel" id="websearch" style="padding:22px;margin-top:24px"><div class="eyebrow">M-AI / WEB INTELLIGENCE</div><h3>Wyszukiwanie informacji w internecie</h3><p class="desc">Wpisz pytanie, a M-AI pobierze kontekst i źródła z wyszukiwarki. Wyniki są fragmentami stron, nie gwarancją prawdziwości — sprawdzaj datę i źródło.</p><form id="web-search-form" class="market-search"><input id="web-query" placeholder="Czego mam poszukać w internecie?" required maxlength="500"><button type="submit">SZUKAJ W SIECI</button></form><div id="web-status" class="muted">Darmowe wyszukiwanie DuckDuckGo z awaryjnym źródłem RSS; wyniki są fragmentami stron, bez generatywnego modelu AI.</div><article id="web-answer" class="web-result" style="display:none;white-space:pre-wrap;line-height:1.7"></article><div id="web-results" class="search-results"></div></section>
+<section class="panel" id="websearch" style="padding:22px;margin-top:24px"><div class="eyebrow">M-AI / WEB INTELLIGENCE</div><h3>Wyszukiwanie informacji w internecie</h3><p class="desc">Wpisz pytanie, a M-AI pobierze kontekst i źródła z wyszukiwarki. M-AI najpierw tworzy krótką odpowiedź z fragmentów znalezionych stron, a pod nią pokazuje linki do potwierdzenia informacji.</p><form id="web-search-form" class="market-search"><input id="web-query" placeholder="Czego mam poszukać w internecie?" required maxlength="500"><button type="submit">SZUKAJ W SIECI</button></form><div id="web-status" class="muted">Bezpłatne wyszukiwanie równoległe; odpowiedź jest podsumowaniem fragmentów wyników, a linki źródłowe są poniżej.</div><article id="web-answer" class="web-result" style="display:none;white-space:pre-wrap;line-height:1.7"></article><div id="web-results" class="search-results"></div></section>
 <section class="panel" id="history" style="padding:22px;margin-top:24px"><div class="section-head"><div><div class="eyebrow">PERSONAL ACTIVITY</div><h3>Historia wyszukiwania</h3></div><button id="history-refresh" type="button">ODŚWIEŻ</button></div><div id="history-list" class="history-list"><span class="muted">Zaloguj się, aby zobaczyć historię.</span></div></section>
 <section class="lower"><article class="panel spending"><div class="eyebrow">PUBLIC INDICATOR</div><h3>Wydatki wojskowe</h3><strong id="spending">—</strong><p>Wyświetlana jest wyłącznie wartość opublikowana w źródle. Jeśli źródło nie podaje liczby, panel pokazuje „Brak danych” — bez szacowania.</p></article>
 <article class="panel assistant" id="assistant"><div class="assistant-title"><div><div class="eyebrow">INTERFEJS KONWERSACYJNY</div><h3>✳ M-AI Assistant</h3></div><span class="live">BETA</span></div>
@@ -618,10 +751,10 @@ async function loadCountry(){
   const response=await fetch('/api/country/'+country.value),data=await response.json();if(!response.ok)throw Error('country');
   $('population').textContent=data.population?fmt(data.population.value):'Brak danych';$('population-year').textContent=data.population?'Rok: '+data.population.year:'Brak danych';
   $('gdp').textContent=data.gdp?money(data.gdp.value):'Brak danych';$('gdp-year').textContent=data.gdp?'Rok: '+data.gdp.year:'Brak danych';
-  $('defense').textContent=data.defense_share?Number(data.defense_share.value).toFixed(2)+'%':'Brak danych';$('defense-year').textContent=data.defense_share?'Rok: '+data.defense_share.year:'Brak danych';
-  $('personnel').textContent=data.personnel?fmt(data.personnel.value):'Brak danych';$('personnel-year').textContent=data.personnel?'Rok: '+data.personnel.year:'Brak danych';
+  $('defense').textContent=data.defense_share?Number(data.defense_share.value).toFixed(2)+'%':'Brak danych';$('defense-year').textContent=data.defense_share?'Rok: '+data.defense_share.year+' · '+(data.defense_share_source||'źródło publiczne'):'Brak danych w źródle';
+  $('personnel').textContent=data.personnel?fmt(data.personnel.value):'Brak danych';$('personnel-year').textContent=data.personnel?'Rok: '+data.personnel.year+' · '+(data.personnel_source||'źródło publiczne'):'Brak danych w źródle';
   $('military-spending').textContent=data.reported_spending!=null?money(data.reported_spending):'Brak danych';
-  $('military-spending-year').textContent=data.military_expenditure?'Rok: '+data.military_expenditure.year:'Brak danych w źródle';
+  $('military-spending-year').textContent=data.military_expenditure?'Rok: '+data.military_expenditure.year+' · '+(data.military_expenditure_source||'źródło publiczne'):'Brak danych w źródle';
   $('personnel-ratio').textContent=data.personnel_per_1000!=null?Number(data.personnel_per_1000).toFixed(2):'Brak danych';
   $('capital').textContent=data.capital||'Brak danych';$('region').textContent=data.region||'Brak danych';$('income-level').textContent=data.income_level||'Brak danych';
   $('land-area').textContent=data.land_area?fmt(data.land_area.value):'Brak danych';$('land-area-year').textContent=data.land_area?'Rok: '+data.land_area.year:'Brak danych';
@@ -644,9 +777,63 @@ let stockTimer=null, activeStock=null;
 $('stock-query').addEventListener('input',()=>{clearTimeout(stockTimer);const q=$('stock-query').value.trim();if(q.length<2){$('stock-suggestions').hidden=true;return;}stockTimer=setTimeout(()=>searchStocks(q,false),550);});
 $('stock-search-button').addEventListener('click',()=>searchStocks($('stock-query').value,true));
 async function searchStocks(q,openFirst){if(q.trim().length<2)return;$('stock-status').textContent='Wyszukiwanie w publicznym katalogu SEC…';try{const r=await fetch('/api/stocks/search?q='+encodeURIComponent(q));const d=await r.json();if(!r.ok)throw Error(d.error||'Błąd wyszukiwania');const box=$('stock-suggestions');box.innerHTML='';(d.results||[]).forEach(item=>{const el=document.createElement('div');el.className='suggestion';const name=document.createElement('b');name.textContent=item.name+' ('+item.symbol+')';const meta=document.createElement('small');meta.textContent=[item.exchange,item.country].filter(Boolean).join(' · ');el.append(name,meta);el.addEventListener('click',()=>openStock(item));box.appendChild(el);});box.hidden=!(d.results||[]).length;$('stock-status').textContent=d.results?.length?'Znaleziono '+d.results.length+' wyników. Wybierz firmę.':'Nie znaleziono spółki w katalogu SEC (spółki raportujące w USA).';if(openFirst&&d.results?.length)openStock(d.results[0]);}catch(e){$('stock-status').textContent=e.message;}}
-async function openStock(item){activeStock=item;$('stock-suggestions').hidden=true;$('stock-detail').style.display='block';$('stock-title').textContent=item.name;$('stock-symbol').textContent=item.symbol;$('stock-meta').textContent=[item.exchange,item.country].filter(Boolean).join(' · ')||'Szczegóły spółki zależą od danych dostawcy';$('stock-chart-note').textContent='Pobieranie historii…';try{const r=await fetch('/api/stocks/history?symbol='+encodeURIComponent(item.symbol));const d=await r.json();if(!r.ok)throw Error(d.error||'Brak historii');drawStockChart(d.history||[]);$('stock-chart-note').textContent=(d.note||'')+' Źródło: '+(d.source||'Stooq')+'. Ostatni dostępny dzień: '+(d.last_updated||'brak danych')+'.';}catch(e){$('stock-chart-note').textContent=e.message;drawStockChart([]);}}
-function drawStockChart(points){const canvas=$('stock-chart');const rect=canvas.getBoundingClientRect();const ratio=window.devicePixelRatio||1;canvas.width=Math.max(300,rect.width*ratio);canvas.height=Math.max(180,rect.height*ratio);const ctx=canvas.getContext('2d');ctx.scale(ratio,ratio);const w=canvas.width/ratio,h=canvas.height/ratio;ctx.clearRect(0,0,w,h);ctx.font='11px Manrope';ctx.fillStyle='#91a2ac';if(!points.length){ctx.fillText('Brak historii do narysowania',12,25);return;}const values=points.map(p=>Number(p.close)).filter(Number.isFinite);if(!values.length){ctx.fillText('Brak poprawnych wartości',12,25);return;}const min=Math.min(...values),max=Math.max(...values),pad=34;for(let i=0;i<4;i++){const y=pad+(h-2*pad)*i/3;ctx.strokeStyle='#263640';ctx.beginPath();ctx.moveTo(pad,y);ctx.lineTo(w-12,y);ctx.stroke();}const range=max-min||1;ctx.beginPath();values.forEach((v,i)=>{const x=pad+(w-pad-16)*(i/Math.max(1,values.length-1));const y=h-pad-(v-min)/range*(h-2*pad);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.strokeStyle='#69e0bd';ctx.lineWidth=2;ctx.stroke();ctx.fillStyle='#eaf1f5';ctx.fillText('Najwyżej: '+max.toFixed(2),pad,16);ctx.fillStyle='#91a2ac';ctx.fillText('Najniżej: '+min.toFixed(2),pad,h-8);}
-window.addEventListener('resize',()=>{if(activeStock)openStock(activeStock);});
+let activeStockPoints=[];
+async function openStock(item){
+ activeStock=item;$('stock-suggestions').hidden=true;$('stock-detail').style.display='block';
+ $('stock-title').textContent=item.name;$('stock-symbol').textContent=item.symbol;
+ $('stock-meta').textContent=[item.exchange,item.country].filter(Boolean).join(' · ')||'Szczegóły spółki zależą od danych dostawcy';
+ $('stock-chart-note').textContent='Pobieranie historii…';
+ try{
+  const r=await fetch('/api/stocks/history?symbol='+encodeURIComponent(item.symbol));
+  const d=await r.json();if(!r.ok)throw Error(d.error||'Brak historii');
+  activeStockPoints=d.history||[];drawStockChart(activeStockPoints);
+  $('stock-chart-note').textContent=(d.note||'')+' Źródło: '+(d.source||'')+'. Ostatni dostępny dzień: '+(d.last_updated||'brak danych')+'.';
+ }catch(e){activeStockPoints=[];$('stock-chart-note').textContent=e.message;drawStockChart([]);}
+}
+let stockChartGeometry=null;
+function drawStockChart(points){
+ const canvas=$('stock-chart'),tooltip=$('stock-tooltip'),rect=canvas.getBoundingClientRect();
+ const ratio=window.devicePixelRatio||1,w=Math.max(300,rect.width),h=Math.max(180,rect.height);
+ canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);
+ const ctx=canvas.getContext('2d');ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,w,h);
+ ctx.font='10px Manrope';ctx.fillStyle='#91a2ac';
+ const valid=points.filter(p=>Number.isFinite(Number(p.close))&&p.date).map(p=>({...p,close:Number(p.close)}));
+ if(!valid.length){ctx.fillText('Brak historii do narysowania',12,25);stockChartGeometry=null;tooltip.hidden=true;return;}
+ const values=valid.map(p=>p.close),min=Math.min(...values),max=Math.max(...values),range=max-min||1;
+ const plot={left:62,right:w-18,top:22,bottom:h-42};
+ const xAt=i=>plot.left+(plot.right-plot.left)*(i/Math.max(1,valid.length-1));
+ const yAt=v=>plot.bottom-(v-min)/range*(plot.bottom-plot.top);
+ // Siatka i oznaczenia osi Y.
+ for(let i=0;i<5;i++){
+  const y=plot.top+(plot.bottom-plot.top)*i/4;
+  const value=max-(max-min)*i/4;
+  ctx.strokeStyle='#263640';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(plot.left,y);ctx.lineTo(plot.right,y);ctx.stroke();
+  ctx.fillStyle='#91a2ac';ctx.textAlign='right';ctx.fillText(value.toLocaleString('pl-PL',{maximumFractionDigits:2}),plot.left-8,y+3);
+ }
+ // Oś X: daty na początku, w środku i na końcu szeregu.
+ const dateIndexes=[0,Math.floor((valid.length-1)/2),valid.length-1].filter((v,i,a)=>a.indexOf(v)===i);
+ ctx.textAlign='center';ctx.fillStyle='#91a2ac';
+ dateIndexes.forEach(i=>{const d=valid[i].date;const label=d.length>=10?d.slice(8,10)+'.'+d.slice(5,7)+'.'+d.slice(2,4):d;ctx.fillText(label,xAt(i),h-16);});
+ // Linia cen.
+ ctx.beginPath();valid.forEach((p,i)=>{const x=xAt(i),y=yAt(p.close);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});
+ ctx.strokeStyle='#69e0bd';ctx.lineWidth=2;ctx.stroke();
+ stockChartGeometry={points:valid,plot,xAt,yAt,w,h};tooltip.hidden=true;
+}
+const stockCanvas=$('stock-chart');
+stockCanvas.addEventListener('mousemove',event=>{
+ if(!stockChartGeometry)return;
+ const g=stockChartGeometry,rect=stockCanvas.getBoundingClientRect(),x=event.clientX-rect.left;
+ if(x<g.plot.left||x>g.plot.right){$('stock-tooltip').hidden=true;return;}
+ const fraction=(x-g.plot.left)/(g.plot.right-g.plot.left);
+ const index=Math.max(0,Math.min(g.points.length-1,Math.round(fraction*(g.points.length-1))));
+ const point=g.points[index],px=g.xAt(index),py=g.yAt(point.close),tip=$('stock-tooltip');
+ const date=point.date;const price=point.close.toLocaleString('pl-PL',{minimumFractionDigits:2,maximumFractionDigits:4});
+ tip.textContent=date+' · '+price+(point.currency?' '+point.currency:'');tip.hidden=false;
+ const left=Math.max(4,Math.min(rect.width-190,px+12));const top=Math.max(4,Math.min(rect.height-48,py-42));
+ tip.style.left=left+'px';tip.style.top=top+'px';
+});
+stockCanvas.addEventListener('mouseleave',()=>{$('stock-tooltip').hidden=true;});
+window.addEventListener('resize',()=>{if(activeStockPoints.length)drawStockChart(activeStockPoints);});
 
 // Wyszukiwanie internetowe i historia konta.
 $('web-search-form').addEventListener('submit',async e=>{e.preventDefault();const q=$('web-query').value.trim();if(!q)return;$('web-status').textContent='Wyszukiwanie w internecie…';$('web-results').innerHTML='';try{const r=await fetch('/api/web/search?q='+encodeURIComponent(q));const d=await r.json();if(!r.ok)throw Error(d.error||'Nie udało się wyszukać');renderWebResults(d.results||[],d.answer||'');$('web-status').textContent=d.note||'Wyniki wyszukiwania';loadHistory();}catch(err){$('web-status').textContent=err.message;}});

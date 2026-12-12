@@ -1,27 +1,32 @@
-# M-AI — Military-AI (wersja bezpłatna)
+# M-AI — Military-AI (wersja bez płatnych kluczy)
 
-Edukacyjny panel łączący publiczne dane o państwach, gospodarce i obronności, wyszukiwanie spółek, wykresy historyczne oraz wyszukiwarkę internetową. Aplikacja nie wymaga płatnych kluczy API.
+Edukacyjna aplikacja internetowa w Pythonie. Nie wymaga płatnych kluczy API ani płatnych usług.
 
-## Źródła i ograniczenia
-- **Państwa i gospodarka:** World Bank Open Data API (`https://api.worldbank.org/v2/country`).
-- **Wydatki wojskowe:** World Bank WDI, dane pochodzące z bazy SIPRI; rok obserwacji jest wyświetlany w panelu.
-- **Personel wojskowy:** World Bank WDI / The Military Balance (IISS). Dostępna seria kończy się na 2020 r.; nie należy traktować jej jako aktualnego stanu.
-- **Katalog spółek:** publiczny plik SEC Company Tickers Exchange — obejmuje spółki raportujące w USA, nie wszystkie firmy świata.
-- **Wykresy:** aplikacja próbuje pobrać dzienną historię ze Stooq, a w razie braku danych z Yahoo Finance. To źródła zewnętrzne, mogą ograniczać zapytania; notowania na żywo nie są gwarantowane.
-- **Internet:** DuckDuckGo HTML/Lite, a w razie niepowodzenia Bing RSS. Aplikacja pokazuje linki i krótkie fragmenty wyników; nie jest to odpowiedź generowana przez model AI.
+## Uruchomienie lokalne
 
-## Część militarna
-Panel pokazuje zagregowane dane publiczne: wydatki obronne, udział wydatków w PKB, personel wojskowy (z oznaczeniem roku) i ogólne obszary działalności sił zbrojnych. Nie dopisuje niepotwierdzonych liczb ani nie przedstawia starych obserwacji jako danych bieżących. Brak danych w źródle nie oznacza zera.
+```bash
+python app.py
+```
 
-## Konta i historia
-Rejestracja i logowanie używają PBKDF2-HMAC-SHA256 z losową solą. Historia jest przypisana do konta. Baza działa w SQLite (`mai.sqlite3`).
+Aplikacja uruchamia serwer na porcie `8000` (lub na porcie przekazanym przez środowisko `PORT`).
 
-**Ważne:** bezpłatny hosting Render ma nietrwały system plików. Na darmowym planie konta i historia mogą zniknąć po restarcie lub wdrożeniu. Trwałość wymaga zewnętrznej bazy z darmowym limitem lub hostingu z trwałym dyskiem; dostępność darmowych planów może się zmieniać.
+## Źródła i funkcje
 
-## Wdrożenie
-1. Wgraj `app.py`, `render.yaml`, `requirements.txt` i `README.md` do repozytorium GitHub, zastępując stare pliki.
-2. Render automatycznie wykona ponowne wdrożenie.
-3. Nie dodawaj `MARKETSTACK_API_KEY` ani `BRAVE_API_KEY` — ta wersja ich nie używa.
+- **Państwa i gospodarka:** World Bank Indicators API. Wskaźniki pobierane są jako najnowsze dostępne obserwacje; aplikacja pokazuje rok danych.
+- **Wydatki wojskowe:** World Bank / SIPRI. Jeśli World Bank nie zwróci danych, aplikacja próbuje skorzystać z otwartego pliku CSV Our World in Data / SIPRI.
+- **Wydatki jako % PKB:** World Bank / SIPRI, z awaryjną serią Our World in Data / SIPRI.
+- **Personel wojskowy:** seria IISS dostępna przez World Bank oraz alternatywna seria Correlates of War udostępniana przez Our World in Data. Aplikacja wybiera nowszy rok, jeśli alternatywna seria ma obserwację; źródło i rok są wyświetlane obok wartości. Definicje serii różnią się, więc wartości należy porównywać ostrożnie. Seria Correlates of War sięga 2022 r.; nie jest stanem bieżącym.
+- **Giełda:** wyszukiwarka spółek z katalogu SEC; historia dziennych notowań ze Stooq, z awaryjnym źródłem Yahoo Finance. Wykres ma daty na osi poziomej, wartości na osi pionowej i podpowiedź po najechaniu na punkt. Dane nie są gwarantowanymi notowaniami na żywo.
+- **Wyszukiwarka internetowa:** bezpłatne źródła DuckDuckGo i Bing RSS są odpytywane równolegle, z krótkim limitem czasu. Aplikacja pokazuje krótką odpowiedź z fragmentów wyników, a pod nią linki do stron źródłowych. To podsumowanie fragmentów, nie pełna analiza artykułów ani odpowiedź wygenerowana przez duży model AI.
+- **Konta i historia:** lokalna baza SQLite.
 
-## Lokalnie
-Uruchom `python app.py` i otwórz `http://127.0.0.1:8000`.
+## Ważne ograniczenia
+
+- Zewnętrzne, bezpłatne źródła mogą ograniczać automatyczne zapytania lub czasowo nie odpowiadać. W takiej sytuacji aplikacja pokazuje brak danych albo komunikat o problemie — nie wpisuje fikcyjnych wartości.
+- Różne wskaźniki mogą pochodzić z różnych lat. Rok jest wyświetlany przy wartości.
+- Publiczne dane o wydatkach i personelu są danymi zagregowanymi. Nie opisują gotowości, rozmieszczenia ani zdolności operacyjnych.
+- Darmowy hosting może usuwać plik SQLite po ponownym wdrożeniu lub restarcie, jeśli nie ma skonfigurowanego trwałego dysku.
+
+## Wdrożenie na Render
+
+Wgraj do repozytorium pliki `app.py`, `render.yaml`, `requirements.txt` i `README.md`. Render powinien wykonać ponowne wdrożenie. Nie są wymagane żadne nowe zmienne środowiskowe ani płatne klucze.
