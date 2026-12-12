@@ -16,6 +16,7 @@ import hashlib
 import secrets
 import hmac
 import re
+import ipaddress
 import xml.etree.ElementTree as ET
 from http.cookies import SimpleCookie
 from concurrent.futures import ThreadPoolExecutor
@@ -536,6 +537,91 @@ def _normalise_search_url(url):
     return url
 
 
+class ArticleContentParser(__import__("html.parser", fromlist=["HTMLParser"]).HTMLParser):
+    """Wyciąga główny tekst i metadane z HTML bez zewnętrznych bibliotek."""
+    BLOCK_TAGS = {"p", "li", "h1", "h2", "h3", "blockquote"}
+    SKIP_TAGS = {"script", "style", "svg", "nav", "footer", "header", "aside", "form", "noscript", "iframe"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title_parts = []
+        self.parts = []
+        self.meta = {}
+        self.skip_stack = []
+        self.block_stack = []
+        self.current = []
+        self.in_title = False
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag in self.SKIP_TAGS:
+            self.skip_stack.append(tag)
+            return
+        if self.skip_stack:
+            return
+        if tag == "title":
+            self.in_title = True
+        if tag == "meta":
+            key = (attrs.get("property") or attrs.get("name") or "").casefold()
+            value = (attrs.get("content") or "").strip()
+            if key and value:
+                self.meta[key] = value
+        if tag in self.BLOCK_TAGS:
+            if self.current:
+                self._flush()
+            self.block_stack.append(tag)
+
+    def handle_endtag(self, tag):
+        if self.skip_stack:
+            if tag in self.skip_stack:
+                reverse_index = self.skip_stack[::-1].index(tag)
+                del self.skip_stack[len(self.skip_stack) - reverse_index - 1:]
+            return
+        if tag == "title":
+            self.in_title = False
+        if tag in self.block_stack:
+            self._flush()
+            reverse_index = self.block_stack[::-1].index(tag)
+            del self.block_stack[len(self.block_stack) - reverse_index - 1:]
+
+    def handle_data(self, data):
+        if self.skip_stack:
+            return
+        value = re.sub(r"\s+", " ", data or " ").strip()
+        if not value:
+            return
+        if self.in_title:
+            self.title_parts.append(value)
+        elif self.block_stack:
+            self.current.append(value)
+
+    def _flush(self):
+        value = re.sub(r"\s+", " ", " ".join(self.current)).strip()
+        if len(value) >= 45:
+            self.parts.append(value)
+        self.current = []
+
+
+def _safe_public_http_url(url):
+    """Nie pobieraj stron lokalnych ani adresów spoza HTTP/HTTPS."""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        host = parsed.hostname.casefold().rstrip(".")
+        if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+            if not ip.is_global:
+                return False
+        except ValueError:
+            pass
+        return True
+    except Exception:
+        return False
+
+
 def _bing_rss_results(query):
     """Awaryjny odczyt publicznego kanału RSS Bing."""
     url = "https://www.bing.com/search?" + urlencode({"q": query, "format": "rss"})
@@ -543,17 +629,17 @@ def _bing_rss_results(query):
         "User-Agent": "Mozilla/5.0 (compatible; MAIResearch/1.0)",
         "Accept": "application/rss+xml, application/xml, text/xml",
     })
-    with urlopen(request, timeout=7) as response:
-        raw = response.read()
+    with urlopen(request, timeout=6) as response:
+        raw = response.read(400_000)
     root = ET.fromstring(raw)
     results = []
-    for item in root.findall(".//item")[:7]:
+    for item in root.findall(".//item")[:8]:
         title = (item.findtext("title") or "").strip()
-        link = (item.findtext("link") or "").strip()
+        link = _normalise_search_url(item.findtext("link") or "")
         snippet = re.sub(r"<[^>]+>", " ", item.findtext("description") or "")
         snippet = re.sub(r"\s+", " ", snippet).strip()
-        if title and link.startswith("http"):
-            results.append({"title": title, "url": link, "snippet": snippet})
+        if title and _safe_public_http_url(link):
+            results.append({"title": title, "url": link, "snippet": snippet, "engine": "Bing"})
     return results
 
 
@@ -563,18 +649,129 @@ def _ddg_results(query, host, path):
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml",
     })
-    with urlopen(request, timeout=7) as response:
-        html = response.read().decode("utf-8", errors="replace")
+    with urlopen(request, timeout=6) as response:
+        html = response.read(700_000).decode("utf-8", errors="replace")
     parser = SearchHTMLParser()
     parser.feed(html)
-    results = parser.results[:7]
+    results = parser.results[:8]
+    clean = []
     for item in results:
-        item["url"] = _normalise_search_url(item.get("url"))
-    return [item for item in results if item.get("url", "").startswith("http")]
+        link = _normalise_search_url(item.get("url"))
+        if _safe_public_http_url(link):
+            clean.append({"title": re.sub(r"\s+", " ", item.get("title", "")).strip(),
+                          "url": link,
+                          "snippet": re.sub(r"\s+", " ", item.get("snippet", "")).strip(),
+                          "engine": "DuckDuckGo"})
+    return clean
+
+
+def _fetch_article(item):
+    """Pobiera ograniczoną ilość treści strony, aby odpowiedź nie opierała się tylko na snippecie."""
+    url = item.get("url", "")
+    if not _safe_public_http_url(url):
+        return item
+    try:
+        request = Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (compatible; M-AI-Research/1.0)",
+            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
+        })
+        with urlopen(request, timeout=6) as response:
+            content_type = response.headers.get("Content-Type", "").casefold()
+            if content_type and not ("html" in content_type or "xhtml" in content_type):
+                return item
+            raw = response.read(650_000)
+            charset = response.headers.get_content_charset() or "utf-8"
+        html = raw.decode(charset, errors="replace")
+        parser = ArticleContentParser()
+        parser.feed(html)
+        parser._flush()
+        page_title = " ".join(parser.title_parts).strip()
+        if page_title:
+            item["page_title"] = page_title[:240]
+        item["content"] = "\n".join(parser.parts)[:14_000]
+        item["description"] = (parser.meta.get("description") or parser.meta.get("og:description") or
+                               parser.meta.get("twitter:description") or "")[:700]
+        item["published"] = (parser.meta.get("article:published_time") or parser.meta.get("datepublished") or
+                             parser.meta.get("date") or parser.meta.get("pubdate") or "")[:40]
+    except Exception as exc:
+        item["fetch_error"] = str(exc)[:100]
+    return item
+
+
+def _query_terms(query):
+    stop = {
+        "jaki", "jaka", "jakie", "jest", "są", "czy", "oraz", "tego", "też", "dla", "przez", "pod", "nad",
+        "the", "and", "for", "with", "from", "that", "this", "what", "when", "where", "who", "how", "why",
+        "are", "was", "were", "does", "did", "have", "has", "into", "about", "tell", "show", "find",
+    }
+    return [w for w in re.findall(r"[a-ząćęłńóśźż0-9]{3,}", query.casefold()) if w not in stop]
+
+
+def _relevant_sentences(query, results):
+    terms = _query_terms(query)
+    candidates = []
+    for index, item in enumerate(results, 1):
+        source_text = item.get("content") or item.get("description") or item.get("snippet") or ""
+        source_text = re.sub(r"\s+", " ", source_text)
+        sentences = re.split(r"(?<=[.!?])\s+(?=[A-ZĄĆĘŁŃÓŚŹŻ0-9])|\s+[•▪]\s+", source_text)
+        local = []
+        for sentence in sentences:
+            sentence = sentence.strip(" \t\r\n•-–")
+            if not 55 <= len(sentence) <= 480:
+                continue
+            words = set(re.findall(r"[a-ząćęłńóśźż0-9]{3,}", sentence.casefold()))
+            if terms:
+                hits = sum(1 for term in terms if term in words or any(len(term) >= 5 and (word.startswith(term[:5]) or term.startswith(word[:5])) for word in words))
+                if hits == 0:
+                    continue
+                score = hits / min(len(terms), 5)
+            else:
+                score = 0.1
+            local.append((score, sentence, index))
+        local.sort(key=lambda x: (x[0], min(len(x[1]), 280)), reverse=True)
+        candidates.extend(local[:2])
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    chosen = []
+    used_sources = set()
+    for score, sentence, index in candidates:
+        if index in used_sources:
+            continue
+        chosen.append((sentence, index))
+        used_sources.add(index)
+        if len(chosen) >= 5:
+            break
+    return chosen
+
+
+def _compose_researched_answer(query, results):
+    evidence = _relevant_sentences(query, results)
+    if not evidence:
+        snippets = []
+        for index, item in enumerate(results, 1):
+            text = item.get("snippet") or item.get("description") or ""
+            if text and len(text) > 35:
+                snippets.append((text[:360], index))
+            if len(snippets) >= 3:
+                break
+        evidence = snippets
+    if not evidence:
+        return ("Znalazłem strony powiązane z pytaniem, ale nie udało się odczytać wystarczającej treści, ") + \
+               ("aby przygotować rzetelną odpowiedź. Otwórz źródła poniżej lub spróbuj sformułować pytanie dokładniej.")
+
+    lines = ["Odpowiedź M-AI na podstawie odczytanych źródeł:"]
+    for sentence, index in evidence:
+        lines.append(f"• {sentence} [{index}]")
+    distinct_domains = {urlparse(item.get("url", "")).netloc.casefold().removeprefix("www.") for item in results}
+    if len(distinct_domains) >= 2 and len(evidence) >= 2:
+        lines.append("\nInformacje zestawiono z kilku niezależnych stron. Sprawdź daty publikacji i kontekst w źródłach.")
+    else:
+        lines.append("\nUwaga: znaleziono ograniczoną liczbę niezależnych źródeł; traktuj odpowiedź jako wstępne podsumowanie.")
+    lines.append("Numery w nawiasach kwadratowych odpowiadają linkom poniżej. Jeśli źródła nie podają odpowiedzi wprost, M-AI nie dopowiada brakujących faktów.")
+    return "\n".join(lines)
 
 
 def brave_context(query):
-    """Szybkie, bezpłatne wyszukiwanie przez równoległe źródła publiczne."""
+    """Wyszukiwanie i krótkie podsumowanie oparte na treści publicznych stron."""
     query = query.strip()[:500]
     key = query.casefold()
     cached = WEB_SEARCH_CACHE.get(key)
@@ -582,7 +779,7 @@ def brave_context(query):
         return cached[1]
 
     errors = []
-    results = []
+    collected = []
     jobs = [
         ("DuckDuckGo HTML", lambda: _ddg_results(query, "html.duckduckgo.com", "/html/")),
         ("DuckDuckGo Lite", lambda: _ddg_results(query, "lite.duckduckgo.com", "/lite/")),
@@ -592,47 +789,60 @@ def brave_context(query):
     futures = {executor.submit(fn): name for name, fn in jobs}
     try:
         from concurrent.futures import as_completed
-        for future in as_completed(futures, timeout=8):
+        for future in as_completed(futures, timeout=6):
             name = futures[future]
             try:
                 candidate = future.result()
-                if candidate:
-                    results = candidate[:7]
+                for item in candidate:
+                    host = urlparse(item.get("url", "")).netloc.casefold().removeprefix("www.")
+                    if host and not any(urlparse(old.get("url", "")).netloc.casefold().removeprefix("www.") == host for old in collected):
+                        collected.append(item)
+                if len(collected) >= 8:
                     break
-                errors.append(name + ": brak wyników")
+                if not candidate:
+                    errors.append(name + ": brak wyników")
             except Exception as exc:
-                errors.append(name + ": " + str(exc)[:120])
+                errors.append(name + ": " + str(exc)[:100])
     except TimeoutError:
-        errors.append("Przekroczono limit czasu wyszukiwania (8 s).")
+        errors.append("Część wyszukiwarek przekroczyła limit czasu.")
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
 
+    results = collected[:6]
     if results:
-        snippets = []
-        seen = set()
-        for item in results:
-            snippet = re.sub(r"\s+", " ", (item.get("snippet") or "")).strip()
-            if snippet and snippet.casefold() not in seen:
-                snippets.append(snippet)
-                seen.add(snippet.casefold())
-            if len(snippets) >= 3:
-                break
-        if snippets:
-            answer = "Odpowiedź na podstawie znalezionych źródeł: " + " ".join(snippets)
-        else:
-            answer = "Znalazłem pasujące strony, ale wyszukiwarka nie udostępniła ich opisów. Otwórz linki poniżej, aby sprawdzić pełną treść."
-        answer += "\n\nTo krótkie podsumowanie fragmentów wyników, a nie niezależna weryfikacja faktów. Poniżej znajdziesz strony do potwierdzenia informacji."
+        fetcher = ThreadPoolExecutor(max_workers=min(4, len(results)))
+        futures = [fetcher.submit(_fetch_article, item) for item in results[:4]]
+        try:
+            from concurrent.futures import as_completed
+            for future in as_completed(futures, timeout=6):
+                try:
+                    item = future.result()
+                    for pos, original in enumerate(results):
+                        if original.get("url") == item.get("url"):
+                            results[pos] = item
+                            break
+                except Exception:
+                    pass
+        except TimeoutError:
+            pass
+        finally:
+            fetcher.shutdown(wait=False, cancel_futures=True)
+
+        answer = _compose_researched_answer(query, results)
     else:
-        answer = "Nie udało się uzyskać odpowiedzi, ponieważ bezpłatne wyszukiwarki nie zwróciły wyników. Spróbuj ponownie za chwilę."
+        answer = "Nie udało się uzyskać wyników z bezpłatnych wyszukiwarek. Spróbuj ponownie za chwilę lub zmień treść zapytania."
         if errors:
             answer += "\n\nSzczegóły: " + " | ".join(errors)
 
+    # Nie wysyłamy pełnych treści artykułów do przeglądarki; tylko opis i metadane źródeł.
+    public_results = [{k: item.get(k, "") for k in ("title", "url", "snippet", "engine", "published", "page_title")}
+                      for item in results]
     result = {
         "query": query,
         "answer": answer,
-        "results": results,
-        "source": "DuckDuckGo / Bing RSS",
-        "note": "Najpierw wyświetlane jest podsumowanie znalezionych fragmentów, a niżej linki do stron źródłowych. Bezpłatne wyszukiwarki mogą czasem ograniczać zapytania.",
+        "results": public_results,
+        "source": "DuckDuckGo / Bing RSS + treść stron źródłowych",
+        "note": "M-AI odczytuje dostępny tekst stron i wiąże najważniejsze fragmenty z numerami źródeł. Linki prowadzą do publikacji źródłowych; sprawdź ich daty i kontekst.",
     }
     WEB_SEARCH_CACHE[key] = (time.time(), result)
     return result
@@ -837,7 +1047,7 @@ window.addEventListener('resize',()=>{if(activeStockPoints.length)drawStockChart
 
 // Wyszukiwanie internetowe i historia konta.
 $('web-search-form').addEventListener('submit',async e=>{e.preventDefault();const q=$('web-query').value.trim();if(!q)return;$('web-status').textContent='Wyszukiwanie w internecie…';$('web-results').innerHTML='';try{const r=await fetch('/api/web/search?q='+encodeURIComponent(q));const d=await r.json();if(!r.ok)throw Error(d.error||'Nie udało się wyszukać');renderWebResults(d.results||[],d.answer||'');$('web-status').textContent=d.note||'Wyniki wyszukiwania';loadHistory();}catch(err){$('web-status').textContent=err.message;}});
-function renderWebResults(results,answer=''){const answerBox=$('web-answer');answerBox.style.display=answer?'block':'none';answerBox.textContent=answer;const root=$('web-results');root.innerHTML='';if(!results.length){root.textContent='Brak dodatkowych linków źródłowych.';return;}results.forEach(item=>{const card=document.createElement('article');card.className='web-result';const a=document.createElement('a');a.href=item.url;a.target='_blank';a.rel='noopener noreferrer';a.textContent=item.title||item.url;const p=document.createElement('p');p.textContent=item.snippet||'Brak opisu';const url=document.createElement('small');url.className='muted';url.textContent=item.url;card.append(a,p,url);root.appendChild(card);});}
+function renderWebResults(results,answer=''){const answerBox=$('web-answer');answerBox.style.display=answer?'block':'none';answerBox.textContent=answer;const root=$('web-results');root.innerHTML='';if(!results.length){root.textContent='Brak dodatkowych linków źródłowych.';return;}results.forEach(item=>{const card=document.createElement('article');card.className='web-result';const a=document.createElement('a');a.href=item.url;a.target='_blank';a.rel='noopener noreferrer';a.textContent=item.page_title||item.title||item.url;const p=document.createElement('p');p.textContent=item.snippet||'Opis niedostępny — odpowiedź może korzystać z odczytanej treści strony.';const meta=document.createElement('small');meta.className='muted';meta.textContent=[item.engine,item.published?'Publikacja: '+item.published:''].filter(Boolean).join(' · ');const url=document.createElement('small');url.className='muted';url.textContent=item.url;card.append(a,p,meta,url);root.appendChild(card);});}
 $('history-refresh').addEventListener('click',loadHistory);
 async function loadHistory(){try{const r=await fetch('/api/history');const d=await r.json();if(!r.ok)throw Error(d.error||'Zaloguj się');const root=$('history-list');root.innerHTML='';if(!d.items?.length){root.textContent='Brak wcześniejszych wyszukiwań.';return;}d.items.forEach(item=>{const row=document.createElement('div');row.className='history-row';const q=document.createElement('span');q.textContent=item.query;const meta=document.createElement('small');meta.textContent=item.category+' · '+new Date(item.created_at*1000).toLocaleString('pl-PL');row.append(q,meta);root.appendChild(row);});}catch(e){$('history-list').textContent=e.message;}}
 </script></body></html>'''
