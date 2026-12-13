@@ -1,6 +1,6 @@
 # M&E-AI — Military & Economy AI
 
-Edukacyjna aplikacja webowa w Pythonie, korzystająca z publicznych źródeł danych. Projekt nie wymaga płatnych API. Główna aplikacja pozostaje w `app.py` i korzysta z SQLite.
+Edukacyjna aplikacja webowa w Pythonie, korzystająca z publicznych źródeł danych. Projekt nie wymaga płatnych bibliotek Python ani klucza API do podstawowych funkcji. Główna aplikacja pozostaje w `app.py` i korzysta z SQLite.
 
 ## Uruchomienie lokalne
 
@@ -13,39 +13,38 @@ Następnie otwórz `http://localhost:8000`.
 
 ## Co zawiera ta wersja
 
+- **Osobne widoki w jednej stronie:** panel główny, profil państwa, gospodarka, giełda, waluty, Counter, AI Studio, historia i asystent. Nawigacja przełącza widoki bez otwierania osobnych witryn.
+- **Okna szczegółów:** wybrana spółka otwiera się w oknie modalnym na stronie. Ustawienia profilu otwierają się ikoną koła zębatego w górnym pasku.
 - **Dane państw i obronności:** zagregowane dane publiczne World Bank oraz wybrane serie OWID/SIPRI.
 - **Gospodarka:** wskaźniki makroekonomiczne World Bank z rokiem obserwacji.
-- **Giełda:** wyszukiwanie spółek przez publiczny endpoint wyszukiwania Yahoo Finance, z katalogiem SEC jako awaryjnym źródłem; dzienne wykresy Stooq/Yahoo Finance; cena zamknięcia i data ostatniej obserwacji.
-- **Wzrosty i spadki akcji:** Yahoo Finance public screener dla dziennych zmian. Gdy nie odpowiada, aplikacja pokazuje ograniczony koszyk dużych spółek i oblicza zmianę z ostatnich dostępnych sesji. To nie jest pełny ranking wszystkich spółek.
+- **Giełda:** wyszukiwanie spółek przez publiczne źródła, dzienne wykresy Stooq/Yahoo Finance; cena zamknięcia i data ostatniej obserwacji.
+- **Wzrosty i spadki akcji:** Yahoo Finance public screener, a przy jego niedostępności rozszerzony koszyk międzynarodowych spółek. Fallback liczy zmianę między dwiema ostatnimi dostępnymi sesjami. Nie jest to pełny ranking wszystkich spółek świata.
 - **Waluty:** katalog walut z Frankfurter API, wyszukiwanie kodu/nazwy/kraju, kursy historyczne i wykresy. Dane referencyjne z banków centralnych, a nie notowania transakcyjne na żywo.
-- **Wzrosty i spadki walut:** porównanie walut względem EUR na podstawie ostatniego dostępnego okresu. Spadek liczby jednostek waluty za 1 EUR oznacza umocnienie tej waluty względem EUR.
-- **Jeden asystent M&E-AI:** sam wybiera wyszukiwanie internetowe dla pytań wymagających aktualnych lub szerszych informacji; nie wyświetla użytkownikowi listy linków. Kalkulator obsługuje podstawowe działania arytmetyczne i potęgowanie.
-- **Języki:** polski, angielski, niemiecki, hiszpański, chiński, francuski, portugalski, rosyjski, japoński, włoski i arabski. Treść pobrana z internetu jest tłumaczona bezpłatną usługą, jeśli jest dostępna; przy awarii tłumaczenia fragment może pozostać w języku źródła.
-- **Profil:** nazwy użytkowników są unikalne bez rozróżniania wielkości liter; można zapisać zdjęcie profilowe. Układ dopasowuje się automatycznie do ekranu, z opcją ręcznego wyboru komputera, telefonu, tabletu lub telewizora.
-- **Ikona karty przeglądarki:** wbudowana ikona M&E-AI.
+- **Counter:** zdjęcie przedmiotu, OCR (odczyt tekstu z etykiet i napisów), opis stanu oraz szukanie cen ofertowych z publicznych wyników. Zapytania obejmują m.in. Allegro, OLX, eBay i Ceneo, o ile wyszukiwarki zwrócą indeksowane wyniki. Nie jest to bezpośrednia integracja z API Allegro. OCR odczytuje widoczne znaki, ale nie rozpoznaje pewnie samego obiektu ani jego stanu. Jeśli nie ma dość porównywalnych cen, Counter nie zgaduje.
+- **AI Studio — symulacje:** scenariusze wzrostu PKB, wartości akcji, inflacji/siły nabywczej i zagregowanego budżetu obronnego. Wyniki są obliczeniami opartymi na podanych założeniach, nie prognozami ani rekomendacjami. Symulacje zapisują się w SQLite i są widoczne w przewijanej historii, z przyciskiem ponownego otwarcia.
+- **AI Studio — obrazy:** generator korzysta z zewnętrznego, bezpłatnego endpointu obrazu. Usługa może mieć limity, kolejki lub przerwy w działaniu; nie jest częścią hostingu Render i nie ma gwarancji dostępności.
+- **Asystent M&E-AI:** wyszukiwanie internetowe dla pytań o aktualne informacje oraz kalkulator. To asystent oparty na istniejących regułach i źródłach danych, nie podłączony do płatnego modelu językowego.
+- **Języki:** polski, angielski, niemiecki, hiszpański, chiński, francuski, portugalski, rosyjski, japoński, włoski i arabski.
 
-## Logowanie bez zewnętrznych kont
+## Logowanie i przechowywanie historii
 
-Logowanie działa przez własną nazwę użytkownika i hasło. Aplikacja nie używa Google OAuth, Gmail ani Google Fonts. Nie wysyła automatycznych wiadomości e-mail.
+Logowanie działa przez własną nazwę użytkownika i hasło. Aplikacja nie używa Google OAuth, Gmail ani Google Fonts. Symulacje zapisują się w bazie SQLite po stronie serwera, a dodatkowa kopia historii jest przechowywana w pamięci lokalnej przeglądarki tego użytkownika.
+
+**Ważne dla Render Free:** darmowe usługi Render mają efemeryczny system plików. Plik SQLite (a więc konta i historia serwerowa) może zostać utracony po ponownym uruchomieniu, uśpieniu lub wdrożeniu. Historia symulacji ma kopię w localStorage, ale działa ona tylko w tej samej przeglądarce i może zniknąć po wyczyszczeniu jej danych. Trwałe przechowywanie po stronie serwera wymaga zewnętrznej bazy danych lub usługi z trwałym dyskiem. Szczegóły: `https://render.com/docs/free`.
 
 ## Źródła i ograniczenia
 
 - World Bank Open Data: `https://data.worldbank.org/`
 - Our World in Data: `https://ourworldindata.org/`
-- Yahoo Finance: publiczne, nieoficjalnie udokumentowane endpointy używane przez serwis Yahoo Finance. Mogą zostać ograniczone lub zmienione bez zapowiedzi; dlatego aplikacja ma obsługę błędów i źródła awaryjne.
+- Yahoo Finance: publiczne, nieoficjalnie udokumentowane endpointy; mogą zostać ograniczone lub zmienione.
 - Stooq: `https://stooq.com/`
-- Frankfurter: `https://frankfurter.dev/` — bezpłatne API kursów referencyjnych, bez klucza. API opisuje kursy referencyjne publikowane przez banki centralne, nie notowania w czasie rzeczywistym.
-- Tłumaczenie tekstu: bezpłatny endpoint MyMemory; dostępność i limity zależą od usługi.
+- Frankfurter: `https://frankfurter.dev/` — bezpłatne API kursów referencyjnych.
+- Counter: publiczne wyniki wyszukiwarek i indeksowane oferty; wartości mogą pochodzić z cen ofertowych, nie z potwierdzonych transakcji. Czasem wyniki mogą być niekompletne lub zawierać nietrafne porównania.
+- OCR: Tesseract.js ładowany z CDN; wymaga połączenia z internetem w przeglądarce.
+- Obrazy: zewnętrzna usługa generowania obrazów; bez gwarancji limitów i ciągłej dostępności.
 
-Dane giełdowe i walutowe mogą być opóźnione, niekompletne lub niedostępne dla części instrumentów. Rankingi wzrostów/spadków pokazują historyczną zmianę ceny, a nie prognozę ani rekomendację kupna lub sprzedaży. Aplikacja nie świadczy doradztwa inwestycyjnego.
+Dane giełdowe i walutowe mogą być opóźnione, niekompletne lub niedostępne dla części instrumentów. Rankingi pokazują historyczną zmianę ceny, a nie prognozę ani rekomendację kupna lub sprzedaży. Aplikacja nie świadczy doradztwa inwestycyjnego.
 
-## Render
+## Wdrożenie
 
-Plik `render.yaml` zachowuje dotychczasową konfigurację usługi. Po podmianie plików w repozytorium GitHub i zatwierdzeniu zmian Render może wykonać wdrożenie. Dla trwałości kont i zdjęć profilowych potrzebny jest trwały dysk SQLite zgodnie z konfiguracją usługi Render.
-
-
-## Aktualizacja Counter
-
-- Dodano osobną funkcję Counter: zdjęcie jako podgląd, nazwę/model przedmiotu, opis stanu oraz próbę wyznaczenia przedziału na podstawie publicznie znalezionych cen ofertowych.
-- Counter nie rozpoznaje automatycznie zawartości zdjęcia. Jeżeli nie znajdzie kilku cen porównawczych, nie zgaduje wartości. Ceny ofertowe nie muszą odpowiadać cenom transakcyjnym.
-- Counter nie wycenia broni, amunicji, alkoholu, tytoniu, narkotyków ani leków.
+Plik `render.yaml` zachowuje dotychczasową konfigurację usługi. Aby wdrożyć aktualizację, podmień pliki w repozytorium GitHub i pozwól Render wykonać wdrożenie. Nie mam dostępu do Twojego konta GitHub ani Render, więc nie wdrażam zmian bezpośrednio.
