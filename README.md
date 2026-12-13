@@ -19,12 +19,12 @@ Następnie otwórz `http://localhost:8000`.
 - **Gospodarka:** wskaźniki makroekonomiczne World Bank z rokiem obserwacji.
 - **Giełda:** wyszukiwanie spółek przez publiczne źródła, dzienne wykresy Stooq/Yahoo Finance; cena zamknięcia i data ostatniej obserwacji.
 - **Wzrosty i spadki akcji:** Yahoo Finance public screener, a przy jego niedostępności rozszerzony koszyk międzynarodowych spółek. Fallback liczy zmianę między dwiema ostatnimi dostępnymi sesjami. Nie jest to pełny ranking wszystkich spółek świata.
-- **Waluty:** katalog walut z Frankfurter API, wyszukiwanie kodu/nazwy/kraju, kursy historyczne i wykresy. Dane referencyjne z banków centralnych, a nie notowania transakcyjne na żywo.
+- **Waluty:** katalog walut z Frankfurter API, podpowiedzi podczas wpisywania kodu, nazwy lub kraju, kursy historyczne i wykresy z osiami oraz podpowiedzią daty i kursu po najechaniu na wykres. Dane referencyjne z banków centralnych, a nie notowania transakcyjne na żywo. Waluty i wyszukiwanie spółek są dostępne bez logowania.
 - **Counter:** zdjęcie przedmiotu, OCR (odczyt tekstu z etykiet i napisów), opis stanu oraz szukanie cen ofertowych z publicznych wyników. Zapytania obejmują m.in. Allegro, OLX, eBay i Ceneo, o ile wyszukiwarki zwrócą indeksowane wyniki. Nie jest to bezpośrednia integracja z API Allegro. OCR odczytuje widoczne znaki, ale nie rozpoznaje pewnie samego obiektu ani jego stanu. Jeśli nie ma dość porównywalnych cen, Counter nie zgaduje.
-- **AI Studio — symulacje:** scenariusze wzrostu PKB, wartości akcji, inflacji/siły nabywczej i zagregowanego budżetu obronnego. Wyniki są obliczeniami opartymi na podanych założeniach, nie prognozami ani rekomendacjami. Symulacje zapisują się w SQLite i są widoczne w przewijanej historii, z przyciskiem ponownego otwarcia.
+- **AI Studio — symulacje:** scenariusze wzrostu PKB, wartości akcji, inflacji/siły nabywczej, zagregowanego budżetu obronnego oraz obrazkowa symulacja aerodynamiki Formuły 1 z regulowaną prędkością i kątem skrzydła. Model F1 jest poglądowy i nie zastępuje obliczeń CFD. Wyniki są obliczeniami opartymi na podanych założeniach, nie prognozami ani rekomendacjami. Symulacje zapisują się w SQLite i są widoczne w przewijanej historii, z przyciskiem ponownego otwarcia.
 - **AI Studio — obrazy:** generator korzysta z zewnętrznego, bezpłatnego endpointu obrazu. Usługa może mieć limity, kolejki lub przerwy w działaniu; nie jest częścią hostingu Render i nie ma gwarancji dostępności.
 - **Asystent M&E-AI:** wyszukiwanie internetowe dla pytań o aktualne informacje oraz kalkulator. To asystent oparty na istniejących regułach i źródłach danych, nie podłączony do płatnego modelu językowego.
-- **Języki:** polski, angielski, niemiecki, hiszpański, chiński, francuski, portugalski, rosyjski, japoński, włoski i arabski.
+- **Języki:** polski, angielski, niemiecki, hiszpański, chiński, francuski, portugalski, rosyjski, japoński, włoski i arabski. Wybór znajduje się w zakładce Ustawienia oraz w okienku pod ikoną koła zębatego.
 
 ## Logowanie i przechowywanie historii
 
