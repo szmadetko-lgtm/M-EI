@@ -1008,7 +1008,7 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 @media(max-width:700px){.ai-grid{grid-template-columns:1fr}.modal-card{padding:15px}.topbar{align-items:flex-start}.top-actions{justify-content:flex-end}}
 @media(min-width:1500px){body[data-device="tv"]{font-size:18px}body[data-device="tv"] main{max-width:1800px}body[data-device="tv"] .chart-wrap{height:460px}}
 
-.compare-selectors{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:18px 0}.compare-selectors label{display:flex;flex-direction:column;gap:7px;color:#a8b7c0;font-size:11px}.compare-selectors select{width:100%}.comparison-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:14px}.compare-country{padding:16px;min-width:0}.compare-country h4{font-size:18px;margin:0 0 4px}.compare-capital{color:#91a2ac;font-size:11px;margin-bottom:12px}.compare-group-title{color:var(--mint);font:10px 'DM Mono';letter-spacing:1.2px;margin:16px 0 8px;padding-bottom:7px;border-bottom:1px solid var(--line)}.compare-metric{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #22313c}.compare-metric span{font-size:11px;color:#a9bac4}.compare-metric strong{display:block;font-size:12px;text-align:right;overflow-wrap:anywhere}.compare-metric small{display:block;color:#81919c;font-size:9px;text-align:right;margin-top:3px}.compare-badge{display:inline-block;margin-top:4px;padding:3px 6px;border-radius:4px;background:#1a3b32;color:#8ce4c5;font:9px 'DM Mono'}.compare-badge.neutral{background:#263640;color:#b9c8d0}.compare-badge.loss{background:#38252a;color:#f0a2a2}
+.compare-selectors{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:18px 0}.compare-selectors label{display:flex;flex-direction:column;gap:7px;color:#a8b7c0;font-size:11px}.compare-selectors select,.compare-selectors input{width:100%}.comparison-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:14px}.compare-country{padding:16px;min-width:0}.compare-country h4{font-size:18px;margin:0 0 4px}.compare-capital{color:#91a2ac;font-size:11px;margin-bottom:12px}.compare-group-title{color:var(--mint);font:10px 'DM Mono';letter-spacing:1.2px;margin:16px 0 8px;padding-bottom:7px;border-bottom:1px solid var(--line)}.compare-metric{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #22313c}.compare-metric span{font-size:11px;color:#a9bac4}.compare-metric strong{display:block;font-size:12px;text-align:right;overflow-wrap:anywhere}.compare-metric small{display:block;color:#81919c;font-size:9px;text-align:right;margin-top:3px}.compare-badge{display:inline-block;margin-top:4px;padding:3px 6px;border-radius:4px;background:#1a3b32;color:#8ce4c5;font:9px 'DM Mono'}.compare-badge.neutral{background:#263640;color:#b9c8d0}.compare-badge.loss{background:#38252a;color:#f0a2a2}
 @media(max-width:700px){.compare-selectors,.comparison-columns{grid-template-columns:1fr}}
 </style></head><body>
 <div class="shell">
@@ -1035,8 +1035,8 @@ footer{border-top:1px solid var(--line);margin-top:28px;padding:17px 0;color:var
 <div class="eyebrow">COUNTRY COMPARISON</div><h3>Porównanie państw</h3>
 <p class="desc">Wybierz dwa państwa. Dane są zestawiane wskaźnik po wskaźniku. „Przewaga” oznacza wyłącznie lepszy wynik według kierunku danego wskaźnika, a nie ogólną ocenę państwa. Przy wskaźnikach neutralnych pokazujemy, które państwo ma większą wartość.</p>
 <div class="compare-selectors">
- <label><span>Pierwsze państwo</span><select id="compare-country-a"></select></label>
- <label><span>Drugie państwo</span><select id="compare-country-b"></select></label>
+ <label><span>Pierwsze państwo</span><input id="compare-country-a-search" type="text" list="compare-country-a-options" autocomplete="off" placeholder="Wpisz nazwę państwa, np. Polska"><datalist id="compare-country-a-options"></datalist><select id="compare-country-a" aria-hidden="true" tabindex="-1" style="display:none"></select></label>
+ <label><span>Drugie państwo</span><input id="compare-country-b-search" type="text" list="compare-country-b-options" autocomplete="off" placeholder="Wpisz nazwę państwa, np. Niemcy"><datalist id="compare-country-b-options"></datalist><select id="compare-country-b" aria-hidden="true" tabindex="-1" style="display:none"></select></label>
 </div>
 <div id="comparison-status" class="muted" style="margin:12px 0">Wybierz dwa państwa, aby rozpocząć porównanie.</div>
 <div id="comparison-columns" class="comparison-columns"></div>
@@ -1106,6 +1106,8 @@ const UI_TEXT={
  'Analizuj państwa.':{en:'Analyze countries.',de:'Länder analysieren.',es:'Analiza países.',zh:'分析国家。',fr:'Analysez les pays.',pt:'Analise países.',ru:'Анализируйте страны.',ja:'国を分析する。',it:'Analizza i paesi.',ar:'حلّل الدول.'},
  'Odkrywaj dane.':{en:'Explore data.',de:'Daten entdecken.',es:'Explora los datos.',zh:'探索数据。',fr:'Explorez les données.',pt:'Explore os dados.',ru:'Изучайте данные.',ja:'データを発見する。',it:'Esplora i dati.',ar:'اكتشف البيانات.'},
  'Wybierz państwo':{en:'Select a country',de:'Land auswählen',es:'Selecciona un país',zh:'选择国家',fr:'Choisir un pays',pt:'Escolha um país',ru:'Выберите страну',ja:'国を選択',it:'Seleziona un paese',ar:'اختر دولة'},
+ 'Wybierz państwo z podpowiedzi listy lub wpisz pełną nazwę.':{en:'Choose a country from the suggestions or enter its full name.',de:'Wähle ein Land aus den Vorschlägen oder gib den vollständigen Namen ein.',es:'Elige un país de las sugerencias o escribe su nombre completo.',zh:'请从建议中选择国家，或输入完整名称。',fr:'Choisissez un pays dans les suggestions ou saisissez son nom complet.',pt:'Escolha um país nas sugestões ou digite o nome completo.',ru:'Выберите страну из подсказок или введите полное название.',ja:'候補から国を選ぶか、正式名称を入力してください。',it:'Scegli un paese dai suggerimenti o inserisci il nome completo.',ar:'اختر دولة من الاقتراحات أو أدخل اسمها الكامل.'},
+ 'Brak historii do narysowania':{en:'No price history to display',de:'Keine Kursdaten zum Anzeigen',es:'No hay historial de precios',zh:'没有可显示的价格历史',fr:'Aucun historique de cours à afficher',pt:'Não há histórico de preços',ru:'Нет истории котировок для отображения',ja:'表示できる価格履歴がありません',it:'Nessuno storico prezzi da visualizzare',ar:'لا يوجد سجل أسعار للعرض'},
  'POPULACJA':{en:'POPULATION',de:'BEVÖLKERUNG',es:'POBLACIÓN',zh:'人口',fr:'POPULATION',pt:'POPULAÇÃO',ru:'НАСЕЛЕНИЕ',ja:'人口',it:'POPOLAZIONE',ar:'السكان'},
  'PKB (USD)':{en:'GDP (USD)',de:'BIP (USD)',es:'PIB (USD)',zh:'国内生产总值（美元）',fr:'PIB (USD)',pt:'PIB (USD)',ru:'ВВП (USD)',ja:'GDP (USD)',it:'PIL (USD)',ar:'الناتج المحلي (دولار)'},
  'WYDATKI WOJSKOWE / PKB':{en:'MILITARY SPENDING / GDP',de:'MILITÄRAUSGABEN / BIP',es:'GASTO MILITAR / PIB',zh:'军费 / GDP',fr:'DÉPENSES MILITAIRES / PIB',pt:'GASTOS MILITARES / PIB',ru:'ВОЕННЫЕ РАСХОДЫ / ВВП',ja:'軍事費 / GDP',it:'SPESE MILITARI / PIL',ar:'الإنفاق العسكري / الناتج'},
@@ -1249,7 +1251,7 @@ addUI('Wyszukuj spółki według nazwy lub symbolu, otwieraj wykresy dziennych c
 addUI('Witaj w M&E-AI. Wybierz państwo z listy i zadaj pytanie o dostępne dane publiczne.',['Welcome to M&E-AI. Select a country and ask about available public data.','Willkommen bei M&E-AI. Wähle ein Land und frage nach verfügbaren öffentlichen Daten.','Bienvenido a M&E-AI. Selecciona un país y pregunta por los datos públicos disponibles.','欢迎使用 M&E-AI。选择一个国家并询问可用的公开数据。','Bienvenue dans M&E-AI. Choisissez un pays et posez une question sur les données publiques disponibles.','Bem-vindo ao M&E-AI. Escolha um país e pergunte sobre os dados públicos disponíveis.','Добро пожаловать в M&E-AI. Выберите страну и задайте вопрос об открытых данных.','M&E-AIへようこそ。国を選択し、利用可能な公開データについて質問してください。','Benvenuto in M&E-AI. Seleziona un paese e chiedi informazioni sui dati pubblici disponibili.','مرحباً بك في M&E-AI. اختر دولة واسأل عن البيانات العامة المتاحة.']);
 addUI('Załóż konto lub zaloguj się, aby korzystać z giełdy, wyszukiwania internetowego i własnej historii.',['Create an account or log in to use markets, web search and your personal history.','Erstelle ein Konto oder melde dich an, um Börsen, Websuche und deinen Verlauf zu nutzen.','Crea una cuenta o inicia sesión para usar los mercados, la búsqueda web y tu historial.','注册或登录以使用股市、网络搜索和个人历史记录。','Créez un compte ou connectez-vous pour utiliser les marchés, la recherche web et votre historique.','Crie uma conta ou entre para usar os mercados, a pesquisa na web e seu histórico.','Создайте аккаунт или войдите, чтобы пользоваться биржами, веб-поиском и историей.','市場、ウェブ検索、個人履歴を利用するにはアカウントを作成するかログインしてください。','Crea un account o accedi per usare i mercati, la ricerca web e la cronologia personale.','أنشئ حساباً أو سجّل الدخول لاستخدام الأسواق والبحث على الويب وسجلك الشخصي.']);
 addUI('Projekt edukacyjny • dane mogą być niepełne lub opóźnione',['Educational project • data may be incomplete or delayed','Bildungsprojekt • Daten können unvollständig oder verzögert sein','Proyecto educativo • los datos pueden estar incompletos o retrasados','教育项目 • 数据可能不完整或有延迟','Projet éducatif • les données peuvent être incomplètes ou retardées','Projeto educativo • os dados podem estar incompletos ou atrasados','Учебный проект • данные могут быть неполными или запаздывать','教育プロジェクト • データが不完全または遅延する場合があります','Progetto educativo • i dati potrebbero essere incompleti o in ritardo','مشروع تعليمي • قد تكون البيانات غير مكتملة أو متأخرة']);
-function setLocalizedPlaceholders(){const p={pl:['Wpisz nazwę firmy lub ticker, np. Apple / AAPL','Czego mam poszukać w internecie?','Zapytaj M&E-AI o dane lub informacje...'],en:['Enter company name or ticker, e.g. Apple / AAPL','What should I search for on the web?','Ask M&E-AI about data or information...'],de:['Firmennamen oder Ticker eingeben, z. B. Apple / AAPL','Wonach soll ich im Internet suchen?','Frage M&E-AI nach Daten oder Informationen...'],es:['Escribe el nombre o símbolo, p. ej. Apple / AAPL','¿Qué debo buscar en internet?','Pregunta a M&E-AI sobre datos o información...'],zh:['输入公司名称或股票代码，例如 Apple / AAPL','你想在网上搜索什么？','向 M&E-AI 询问数据或信息…'],fr:['Saisissez le nom ou le symbole, ex. Apple / AAPL','Que dois-je rechercher sur Internet ?','Demandez des données ou des informations à M&E-AI…'],pt:['Digite o nome ou ticker, ex. Apple / AAPL','O que devo pesquisar na internet?','Pergunte ao M&E-AI sobre dados ou informações…'],ru:['Введите название компании или тикер, например Apple / AAPL','Что искать в интернете?','Спросите M&E-AI о данных или информации…'],ja:['会社名またはティッカーを入力（例：Apple / AAPL）','ウェブで何を検索しますか？','データや情報について M&E-AI に質問…'],it:['Inserisci nome o ticker, es. Apple / AAPL','Che cosa devo cercare sul web?','Chiedi a M&E-AI dati o informazioni…'],ar:['أدخل اسم الشركة أو رمزها، مثل Apple / AAPL','ما الذي تريد البحث عنه على الإنترنت؟','اسأل M&E-AI عن البيانات أو المعلومات…']};const a=p[currentLanguage]||p.pl;$('stock-query').placeholder=a[0];$('question').placeholder=a[2];const counterNames={pl:'Np. PlayStation 5 Slim 1 TB',en:'E.g. PlayStation 5 Slim 1 TB',de:'Z. B. PlayStation 5 Slim 1 TB',es:'P. ej. PlayStation 5 Slim 1 TB',zh:'例如 PlayStation 5 Slim 1 TB',fr:'Ex. PlayStation 5 Slim 1 TB',pt:'Ex.: PlayStation 5 Slim 1 TB',ru:'Напр. PlayStation 5 Slim 1 TB',ja:'例：PlayStation 5 Slim 1 TB',it:'Es. PlayStation 5 Slim 1 TB',ar:'مثال: PlayStation 5 Slim 1 TB'};$('counter-name').placeholder=counterNames[currentLanguage]||counterNames.pl;const fx=currentLanguage==='en'?['Base currency or country','Target currency or country']:currentLanguage==='de'?['Basiswährung oder Land','Zielwährung oder Land']:['Waluta lub kraj bazowy','Waluta lub kraj docelowy'];$('currency-base-search').placeholder=fx[0];$('currency-quote-search').placeholder=fx[1];}
+function setLocalizedPlaceholders(){const p={pl:['Wpisz nazwę firmy lub ticker, np. Apple / AAPL','Czego mam poszukać w internecie?','Zapytaj M&E-AI o dane lub informacje...'],en:['Enter company name or ticker, e.g. Apple / AAPL','What should I search for on the web?','Ask M&E-AI about data or information...'],de:['Firmennamen oder Ticker eingeben, z. B. Apple / AAPL','Wonach soll ich im Internet suchen?','Frage M&E-AI nach Daten oder Informationen...'],es:['Escribe el nombre o símbolo, p. ej. Apple / AAPL','¿Qué debo buscar en internet?','Pregunta a M&E-AI sobre datos o información...'],zh:['输入公司名称或股票代码，例如 Apple / AAPL','你想在网上搜索什么？','向 M&E-AI 询问数据或信息…'],fr:['Saisissez le nom ou le symbole, ex. Apple / AAPL','Que dois-je rechercher sur Internet ?','Demandez des données ou des informations à M&E-AI…'],pt:['Digite o nome ou ticker, ex. Apple / AAPL','O que devo pesquisar na internet?','Pergunte ao M&E-AI sobre dados ou informações…'],ru:['Введите название компании или тикер, например Apple / AAPL','Что искать в интернете?','Спросите M&E-AI о данных или информации…'],ja:['会社名またはティッカーを入力（例：Apple / AAPL）','ウェブで何を検索しますか？','データや情報について M&E-AI に質問…'],it:['Inserisci nome o ticker, es. Apple / AAPL','Che cosa devo cercare sul web?','Chiedi a M&E-AI dati o informazioni…'],ar:['أدخل اسم الشركة أو رمزها، مثل Apple / AAPL','ما الذي تريد البحث عنه على الإنترنت؟','اسأل M&E-AI عن البيانات أو المعلومات…']};const a=p[currentLanguage]||p.pl;$('stock-query').placeholder=a[0];$('question').placeholder=a[2];const counterNames={pl:'Np. PlayStation 5 Slim 1 TB',en:'E.g. PlayStation 5 Slim 1 TB',de:'Z. B. PlayStation 5 Slim 1 TB',es:'P. ej. PlayStation 5 Slim 1 TB',zh:'例如 PlayStation 5 Slim 1 TB',fr:'Ex. PlayStation 5 Slim 1 TB',pt:'Ex.: PlayStation 5 Slim 1 TB',ru:'Напр. PlayStation 5 Slim 1 TB',ja:'例：PlayStation 5 Slim 1 TB',it:'Es. PlayStation 5 Slim 1 TB',ar:'مثال: PlayStation 5 Slim 1 TB'};$('counter-name').placeholder=counterNames[currentLanguage]||counterNames.pl;const fx=currentLanguage==='en'?['Base currency or country','Target currency or country']:currentLanguage==='de'?['Basiswährung oder Land','Zielwährung oder Land']:['Waluta lub kraj bazowy','Waluta lub kraj docelowy'];$('currency-base-search').placeholder=fx[0];$('currency-quote-search').placeholder=fx[1];const cp={pl:['Wpisz nazwę państwa, np. Polska','Wpisz nazwę państwa, np. Niemcy'],en:['Type a country, e.g. Poland','Type a country, e.g. Germany'],de:['Land eingeben, z. B. Polen','Land eingeben, z. B. Deutschland'],es:['Escribe un país, p. ej. Polonia','Escribe un país, p. ej. Alemania'],zh:['输入国家，例如波兰','输入国家，例如德国'],fr:['Saisissez un pays, ex. Pologne','Saisissez un pays, ex. Allemagne'],pt:['Digite um país, ex. Polônia','Digite um país, ex. Alemanha'],ru:['Введите страну, например Польша','Введите страну, например Германия'],ja:['国名を入力（例：ポーランド）','国名を入力（例：ドイツ）'],it:['Inserisci un paese, es. Polonia','Inserisci un paese, es. Germania'],ar:['أدخل دولة، مثل بولندا','أدخل دولة، مثل ألمانيا']};const c=cp[currentLanguage]||cp.pl;$('compare-country-a-search').placeholder=c[0];$('compare-country-b-search').placeholder=c[1];}
 let currentLanguage=localStorage.getItem('mai-language')||'pl';
 function tr(text){return (UI_TEXT[text]&&UI_TEXT[text][currentLanguage])||text;}
 function applyLanguage(lang){currentLanguage=LANGUAGE_NAMES[lang]?lang:'pl';localStorage.setItem('mai-language',currentLanguage);$('language-select').value=currentLanguage;if($('language-select-modal'))$('language-select-modal').value=currentLanguage;document.documentElement.lang=currentLanguage;document.documentElement.dir=currentLanguage==='ar'?'rtl':'ltr';
@@ -1294,9 +1296,27 @@ async function loadCountries(){
 function fillCompareCountries(){
  const a=$('compare-country-a'),b=$('compare-country-b');if(!a||!b||!countryRows.length)return;
  const oldA=a.value||country.value||'PL',oldB=b.value||'US';
- [a,b].forEach(sel=>{sel.innerHTML='';countryRows.forEach(item=>{const op=document.createElement('option');op.value=item.code;op.textContent=countryLabel(item)+' ('+item.code+')';sel.appendChild(op);});});
- a.value=countryRows.some(x=>x.code===oldA)?oldA:(countryRows[0]?.code||'');
- b.value=countryRows.some(x=>x.code===oldB)?oldB:(countryRows.find(x=>x.code!==a.value)?.code||a.value);
+ const pairs=[['a',a,oldA],['b',b,oldB]];
+ pairs.forEach(([side,select,oldCode])=>{
+  select.innerHTML='';const list=$('compare-country-'+side+'-options');list.innerHTML='';
+  countryRows.forEach(item=>{const op=document.createElement('option');op.value=item.code;op.textContent=countryLabel(item)+' ('+item.code+')';select.appendChild(op);
+   const suggestion=document.createElement('option');suggestion.value=countryLabel(item);suggestion.label=item.code+' · '+item.name;list.appendChild(suggestion);
+  });
+  select.value=countryRows.some(x=>x.code===oldCode)?oldCode:(countryRows[0]?.code||'');
+  $('compare-country-'+side+'-search').value=countryLabel(countryRows.find(x=>x.code===select.value)||countryRows[0]);
+ });
+}
+function resolveCompareCountry(side){
+ const input=$('compare-country-'+side+'-search'),select=$('compare-country-'+side),raw=input.value.trim().toLocaleLowerCase();
+ if(!raw)return false;
+ const match=countryRows.find(item=>[item.name,countryLabel(item),item.code].some(value=>String(value||'').toLocaleLowerCase()===raw));
+ if(!match){$('comparison-status').textContent=tr('Wybierz państwo z podpowiedzi listy lub wpisz pełną nazwę.');return false;}
+ select.value=match.code;input.value=countryLabel(match);return true;
+}
+function handleCompareCountryInput(side){
+ const input=$('compare-country-'+side+'-search');
+ input.addEventListener('change',()=>{if(resolveCompareCountry(side))loadComparison();});
+ input.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();if(resolveCompareCountry(side))loadComparison();}});
 }
 const compareMetricSpecs=[
  {group:'Informacje ogólne',key:'population',label:'Populacja',type:'number',direction:'neutral'},
@@ -1328,7 +1348,7 @@ const compareMetricSpecs=[
 function compareMetricValue(data,key){
  if(key==='trade_balance')return data.trade_balance==null?null:{value:data.trade_balance,year:'—'};
  if(key==='personnel_per_1000')return data.personnel_per_1000==null?null:{value:data.personnel_per_1000,year:data.personnel?.year||'—'};
- return data[key]||data.indicators?.[key]||null;
+ return data[key]!==undefined&&data[key]!==null?data[key]:(data.indicators?.[key]??null);
 }
 function formatCompareValue(item,type){
  if(!item||item.value==null)return tr('Brak danych');
@@ -1384,7 +1404,7 @@ async function loadComparison(){
   const updated={pl:'Porównanie zaktualizowane.',en:'Comparison updated.',de:'Vergleich aktualisiert.',es:'Comparación actualizada.',zh:'比较已更新。',fr:'Comparaison mise à jour.',pt:'Comparação atualizada.',ru:'Сравнение обновлено.',ja:'比較を更新しました。',it:'Confronto aggiornato.',ar:'تم تحديث المقارنة.'};$('comparison-status').textContent=updated[currentLanguage]+' '+tr('Stolica jest pod nazwą każdego państwa i nie jest punktowana.');
  }catch(e){if(token===compareRequestToken)$('comparison-status').textContent=e.message;}
 }
-$('compare-country-a').addEventListener('change',loadComparison);$('compare-country-b').addEventListener('change',loadComparison);
+$('compare-country-a').addEventListener('change',loadComparison);$('compare-country-b').addEventListener('change',loadComparison);handleCompareCountryInput('a');handleCompareCountryInput('b');
 
 let authMode='login';
 function setAuthMode(mode){authMode=mode;$('auth-confirm').classList.toggle('auth-hidden',mode!=='register');$('auth-submit').textContent=mode==='register'?tr('STWÓRZ KONTO'):tr('ZALOGUJ SIĘ');$('auth-error').textContent='';$('auth-password').autocomplete=mode==='register'?'new-password':'current-password';}
@@ -1475,48 +1495,57 @@ async function openStock(item){
 }
 let stockChartGeometry=null;
 function drawStockChart(points){
- const canvas=$('stock-chart'),tooltip=$('stock-tooltip'),rect=canvas.getBoundingClientRect();
- const ratio=window.devicePixelRatio||1,w=Math.max(300,rect.width),h=Math.max(180,rect.height);
+ const canvas=$('stock-chart'),tooltip=$('stock-tooltip');if(!canvas)return;
+ const rect=canvas.getBoundingClientRect(),ratio=Math.max(1,window.devicePixelRatio||1);
+ const w=Math.max(300,rect.width||canvas.parentElement?.clientWidth||700),h=Math.max(200,rect.height||320);
  canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);
  const ctx=canvas.getContext('2d');ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,w,h);
- ctx.font='10px Manrope';ctx.fillStyle='#91a2ac';
- const valid=points.filter(p=>Number.isFinite(Number(p.close))&&p.date).map(p=>({...p,close:Number(p.close)}));
- if(!valid.length){ctx.fillText('Brak historii do narysowania',12,25);stockChartGeometry=null;tooltip.hidden=true;return;}
- const values=valid.map(p=>p.close),min=Math.min(...values),max=Math.max(...values),range=max-min||1;
- const plot={left:62,right:w-18,top:22,bottom:h-42};
+ const locale=currentLanguage==='zh'?'zh-CN':currentLanguage;
+ ctx.font='10px Manrope, sans-serif';ctx.fillStyle='#91a2ac';
+ const valid=(points||[]).filter(p=>p&&Number.isFinite(Number(p.close))&&p.date).map(p=>({...p,close:Number(p.close)})).sort((a,b)=>String(a.date).localeCompare(String(b.date)));
+ if(!valid.length){ctx.textAlign='left';ctx.fillText(tr('Brak historii do narysowania'),12,25);stockChartGeometry=null;tooltip.hidden=true;return;}
+ const values=valid.map(p=>p.close),rawMin=Math.min(...values),rawMax=Math.max(...values),rawRange=rawMax-rawMin;
+ const pad=rawRange?rawRange*.08:Math.max(Math.abs(rawMax)*.015,.01),min=rawMin-pad,max=rawMax+pad,range=max-min;
+ const plot={left:76,right:w-18,top:24,bottom:h-48};
  const xAt=i=>plot.left+(plot.right-plot.left)*(i/Math.max(1,valid.length-1));
  const yAt=v=>plot.bottom-(v-min)/range*(plot.bottom-plot.top);
- // Siatka i oznaczenia osi Y.
+ ctx.strokeStyle='#263640';ctx.lineWidth=1;
  for(let i=0;i<5;i++){
-  const y=plot.top+(plot.bottom-plot.top)*i/4;
-  const value=max-(max-min)*i/4;
-  ctx.strokeStyle='#263640';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(plot.left,y);ctx.lineTo(plot.right,y);ctx.stroke();
-  ctx.fillStyle='#91a2ac';ctx.textAlign='right';ctx.fillText(value.toLocaleString('pl-PL',{maximumFractionDigits:2}),plot.left-8,y+3);
+  const y=plot.top+(plot.bottom-plot.top)*i/4,value=max-(max-min)*i/4;
+  ctx.beginPath();ctx.moveTo(plot.left,y);ctx.lineTo(plot.right,y);ctx.stroke();
+  ctx.fillStyle='#91a2ac';ctx.textAlign='right';ctx.fillText(value.toLocaleString(locale,{maximumFractionDigits:2}),plot.left-9,y+3);
  }
- // Oś X: daty na początku, w środku i na końcu szeregu.
  const dateIndexes=[0,Math.floor((valid.length-1)/2),valid.length-1].filter((v,i,a)=>a.indexOf(v)===i);
  ctx.textAlign='center';ctx.fillStyle='#91a2ac';
- dateIndexes.forEach(i=>{const d=valid[i].date;const label=d.length>=10?d.slice(8,10)+'.'+d.slice(5,7)+'.'+d.slice(2,4):d;ctx.fillText(label,xAt(i),h-16);});
- // Linia cen.
- ctx.beginPath();valid.forEach((p,i)=>{const x=xAt(i),y=yAt(p.close);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});
- ctx.strokeStyle='#69e0bd';ctx.lineWidth=2;ctx.stroke();
- stockChartGeometry={points:valid,plot,xAt,yAt,w,h};tooltip.hidden=true;
+ dateIndexes.forEach(i=>{const d=String(valid[i].date);const label=d.length>=10?d.slice(8,10)+'.'+d.slice(5,7)+'.'+d.slice(2,4):d;ctx.fillText(label,xAt(i),h-16);});
+ // Delikatne wypełnienie pod linią ułatwia odczyt trendu.
+ const gradient=ctx.createLinearGradient(0,plot.top,0,plot.bottom);gradient.addColorStop(0,'rgba(105,224,189,.20)');gradient.addColorStop(1,'rgba(105,224,189,0)');
+ ctx.beginPath();valid.forEach((point,i)=>{const x=xAt(i),y=yAt(point.close);i?ctx.lineTo(x,y):ctx.moveTo(x,y);});ctx.lineTo(xAt(valid.length-1),plot.bottom);ctx.lineTo(xAt(0),plot.bottom);ctx.closePath();ctx.fillStyle=gradient;ctx.fill();
+ ctx.beginPath();valid.forEach((point,i)=>{const x=xAt(i),y=yAt(point.close);i?ctx.lineTo(x,y):ctx.moveTo(x,y);});
+ ctx.strokeStyle='#69e0bd';ctx.lineWidth=2;ctx.lineJoin='round';ctx.lineCap='round';ctx.stroke();
+ const last=valid[valid.length-1];ctx.beginPath();ctx.arc(xAt(valid.length-1),yAt(last.close),3.5,0,Math.PI*2);ctx.fillStyle='#eaf1f5';ctx.fill();
+ stockChartGeometry={points:valid,plot,xAt,yAt,w,h,min,max};tooltip.hidden=true;
 }
 const stockCanvas=$('stock-chart');
 stockCanvas.addEventListener('mousemove',event=>{
  if(!stockChartGeometry)return;
  const g=stockChartGeometry,rect=stockCanvas.getBoundingClientRect(),x=event.clientX-rect.left;
  if(x<g.plot.left||x>g.plot.right){$('stock-tooltip').hidden=true;return;}
+ drawStockChart(g.points);
  const fraction=(x-g.plot.left)/(g.plot.right-g.plot.left);
  const index=Math.max(0,Math.min(g.points.length-1,Math.round(fraction*(g.points.length-1))));
  const point=g.points[index],px=g.xAt(index),py=g.yAt(point.close),tip=$('stock-tooltip');
- const date=point.date;const price=point.close.toLocaleString('pl-PL',{minimumFractionDigits:2,maximumFractionDigits:4});
- tip.textContent=date+' · '+price+(point.currency?' '+point.currency:'');tip.hidden=false;
- const left=Math.max(4,Math.min(rect.width-190,px+12));const top=Math.max(4,Math.min(rect.height-48,py-42));
+ const locale=currentLanguage==='zh'?'zh-CN':currentLanguage;
+ const price=point.close.toLocaleString(locale,{minimumFractionDigits:2,maximumFractionDigits:4});
+ tip.textContent=point.date+' · '+price+(point.currency?' '+point.currency:'');tip.hidden=false;
+ const left=Math.max(4,Math.min(rect.width-195,px+12));const top=Math.max(4,Math.min(rect.height-48,py-42));
  tip.style.left=left+'px';tip.style.top=top+'px';
+ const ctx=stockCanvas.getContext('2d'),ratio=Math.max(1,window.devicePixelRatio||1);ctx.save();ctx.setTransform(ratio,0,0,ratio,0,0);
+ ctx.strokeStyle='rgba(213,229,233,.55)';ctx.lineWidth=1;ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(px,g.plot.top);ctx.lineTo(px,g.plot.bottom);ctx.moveTo(g.plot.left,py);ctx.lineTo(g.plot.right,py);ctx.stroke();ctx.setLineDash([]);ctx.beginPath();ctx.arc(px,py,4,0,Math.PI*2);ctx.fillStyle='#eaf1f5';ctx.fill();ctx.restore();
 });
 stockCanvas.addEventListener('mouseleave',()=>{$('stock-tooltip').hidden=true;});
 window.addEventListener('resize',()=>{if(activeStockPoints.length)drawStockChart(activeStockPoints);});
+if('ResizeObserver' in window){const stockChartObserver=new ResizeObserver(()=>{if(activeStockPoints.length&&$('stock-detail').style.display!=='none')drawStockChart(activeStockPoints);});stockChartObserver.observe($('stock-chart').parentElement);}
 
 
 // AI Studio: symulacje zapisane w SQLite i historia z możliwością ponownego otwarcia.

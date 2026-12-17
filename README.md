@@ -15,9 +15,9 @@ Następnie otwórz `http://localhost:8000`.
 
 - **Osobne widoki w jednej stronie:** panel główny, profil państwa, gospodarka, giełda, waluty, Counter, AI Studio, historia i asystent. Nawigacja przełącza widoki bez otwierania osobnych witryn.
 - **Okna szczegółów:** wybrana spółka otwiera się w oknie modalnym na stronie. Ustawienia profilu otwierają się ikoną koła zębatego w górnym pasku.
-- **Dane państw i obronności:** zagregowane dane publiczne World Bank oraz wybrane serie OWID/SIPRI.
+- **Porównanie państw:** dwa pola z podpowiedziami nazw krajów; można wpisać nazwę lub wybrać podpowiedź. Zestawienie obejmuje wskaźniki gospodarcze i zagregowane dane obronne, pokazuje rok obserwacji i jawnie oznacza braki danych. Wskaźniki o wartości 0 nie są pomijane.
 - **Gospodarka:** wskaźniki makroekonomiczne World Bank z rokiem obserwacji.
-- **Giełda:** wyszukiwanie spółek przez publiczne źródła, dzienne wykresy Stooq/Yahoo Finance; cena zamknięcia i data ostatniej obserwacji.
+- **Giełda:** wyszukiwanie spółek przez publiczne źródła, dzienne wykresy Stooq/Yahoo Finance z poprawioną skalą osi, czytelnym trendem, datami, podświetleniem punktu pod kursorem i automatycznym dopasowaniem do rozmiaru panelu; cena zamknięcia i data ostatniej obserwacji.
 - **Wzrosty i spadki akcji:** Yahoo Finance public screener, a przy jego niedostępności rozszerzony koszyk międzynarodowych spółek. Fallback liczy zmianę między dwiema ostatnimi dostępnymi sesjami. Nie jest to pełny ranking wszystkich spółek świata.
 - **Waluty:** katalog walut z Frankfurter API, podpowiedzi podczas wpisywania kodu, nazwy lub kraju, kursy historyczne i wykresy z osiami oraz podpowiedzią daty i kursu po najechaniu na wykres. Dane referencyjne z banków centralnych, a nie notowania transakcyjne na żywo. Waluty i wyszukiwanie spółek są dostępne bez logowania.
 - **Counter:** zdjęcie przedmiotu, OCR (odczyt tekstu z etykiet i napisów), opis stanu oraz szukanie cen ofertowych z publicznych wyników. Zapytania obejmują m.in. Allegro, OLX, eBay i Ceneo, o ile wyszukiwarki zwrócą indeksowane wyniki. Nie jest to bezpośrednia integracja z API Allegro. OCR odczytuje widoczne znaki, ale nie rozpoznaje pewnie samego obiektu ani jego stanu. Jeśli nie ma dość porównywalnych cen, Counter nie zgaduje.
@@ -46,5 +46,7 @@ Logowanie działa przez własną nazwę użytkownika i hasło. Aplikacja nie uż
 Dane giełdowe i walutowe mogą być opóźnione, niekompletne lub niedostępne dla części instrumentów. Rankingi pokazują historyczną zmianę ceny, a nie prognozę ani rekomendację kupna lub sprzedaży. Aplikacja nie świadczy doradztwa inwestycyjnego.
 
 ## Wdrożenie
+
+W Render ustaw Build Command: `pip install -r requirements.txt` oraz Start Command: `python app.py`. Aplikacja używa własnego serwera HTTP w `app.py` (nie jest aplikacją WSGI/Flask dla `gunicorn app:app`).
 
 Plik `render.yaml` zachowuje dotychczasową konfigurację usługi. Aby wdrożyć aktualizację, podmień pliki w repozytorium GitHub i pozwól Render wykonać wdrożenie. Nie mam dostępu do Twojego konta GitHub ani Render, więc nie wdrażam zmian bezpośrednio.
