@@ -1,4 +1,4 @@
-# M&E-AI — Military & Economy AI
+# Military and Economy Informations
 
 Edukacyjna aplikacja webowa w Pythonie, korzystająca z publicznych źródeł danych. Projekt nie wymaga płatnych bibliotek Python ani klucza API do podstawowych funkcji. Główna aplikacja pozostaje w `app.py` i korzysta z SQLite.
 
